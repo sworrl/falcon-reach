@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use crate::config::{GeoIpFallback, SaltMode, ServerConfig};
+use crate::config::{SaltMode, ServerConfig};
 use crate::geo::{
     extract_client_ip, extract_edge_geo, hash_visitor_uid, is_bot_or_prefetch, GeoResolver,
     ResolvedGeo,
@@ -49,6 +49,7 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(config: ServerConfig) -> Result<Self, String> {
+        let geo = GeoResolver::new(config.geoip_mmdb.as_deref())?;
         let store = Arc::new(VisitStore::open(&config.db_path, config.cache_ttl_secs)?);
         let guards = Arc::new(TrafficGuards::new(
             config.rate_limit_per_min,
@@ -59,7 +60,7 @@ impl AppState {
             config,
             store,
             guards,
-            geo: GeoResolver::new(),
+            geo,
             metrics: Arc::new(MetricsCounters::default()),
         })
     }
@@ -109,6 +110,7 @@ async fn handle_healthz() -> impl IntoResponse {
 #[derive(Deserialize, Default)]
 struct SiteQuery {
     site: Option<String>,
+    exclude_unknown: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -207,31 +209,16 @@ async fn record_visit_internal(
         );
     }
 
-    let mut geo = if state.config.trust_edge_headers {
+    let edge_geo = if state.config.trust_edge_headers {
         extract_edge_geo(headers)
     } else {
-        ResolvedGeo {
-            country: "??".to_string(),
-            region: String::new(),
-            city: String::new(),
-        }
+        ResolvedGeo::default()
     };
 
-    if (geo.country == "??" || (geo.country == "US" && geo.region.is_empty()))
-        && state.config.geoip_fallback == GeoIpFallback::IpApi
-    {
-        if let Some(looked) = state.geo.lookup_ip_api(&ip).await {
-            if geo.country == "??" && !looked.country.is_empty() {
-                geo.country = looked.country;
-            }
-            if geo.region.is_empty() && !looked.region.is_empty() {
-                geo.region = looked.region;
-            }
-            if geo.city.is_empty() && !looked.city.is_empty() {
-                geo.city = looked.city;
-            }
-        }
-    }
+    let geo = state
+        .geo
+        .resolve_missing(&ip, state.config.geoip_fallback, edge_geo)
+        .await;
 
     let rec = VisitRecord {
         ts: now,
@@ -261,9 +248,13 @@ async fn handle_get_visitors(
 ) -> impl IntoResponse {
     state.metrics.visitor_queries.fetch_add(1, Ordering::Relaxed);
     let now = Utc::now().timestamp();
+    let exclude_unknown = matches!(
+        q.exclude_unknown.as_deref().map(str::trim),
+        Some("1" | "true" | "yes")
+    );
     match state
         .store
-        .get_visitors(q.site.as_deref(), state.config.timezone, now)
+        .get_visitors(q.site.as_deref(), exclude_unknown, state.config.timezone, now)
     {
         Ok(payload) => (StatusCode::OK, Json(serde_json::to_value(payload).unwrap())),
         Err(err) => {

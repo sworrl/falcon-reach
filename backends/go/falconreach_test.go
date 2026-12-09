@@ -5,6 +5,8 @@ package falconreach
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -17,6 +19,7 @@ func newTestServer(t *testing.T, burst int) (*Server, string) {
 	cfg := DefaultConfig()
 	cfg.DBPath = dbPath
 	cfg.HashSalt = "test-salt-value"
+	cfg.GeoIPFallback = "none"
 	cfg.RateLimitPerMin = 60
 	cfg.RateLimitBurst = burst
 	cfg.CacheTTLSecs = 0
@@ -63,7 +66,6 @@ func TestRecordVisitHashesIPAndNormalizesState(t *testing.T) {
 		t.Fatalf("expected 16-char HMAC uid, got %q", uid)
 	}
 
-	// Verify uid matches Rust HMAC-SHA256 output byte-for-byte
 	wantUID := HashVisitorUID("test-salt-value", "198.51.100.42")
 	if uid != wantUID {
 		t.Fatalf("uid mismatch: got %s want %s", uid, wantUID)
@@ -82,11 +84,98 @@ func TestRecordVisitHashesIPAndNormalizesState(t *testing.T) {
 	if ledger.Views != 1 || ledger.Uniques != 1 || len(ledger.Buckets) != 144 {
 		t.Fatalf("unexpected ledger totals: %+v", ledger)
 	}
+	if ledger.UnknownViews != 0 || ledger.UnknownUniques != 0 {
+		t.Fatalf("unexpected unknown totals: %d/%d", ledger.UnknownViews, ledger.UnknownUniques)
+	}
 	if len(ledger.Countries) != 1 || ledger.Countries[0].C != "US" {
 		t.Fatalf("unexpected countries: %+v", ledger.Countries)
 	}
 	if len(ledger.USStates) != 1 || ledger.USStates[0].S != "VA" {
 		t.Fatalf("unexpected states: %+v", ledger.USStates)
+	}
+}
+
+func TestCountryOrderingTorAndExcludeUnknown(t *testing.T) {
+	srv, _ := newTestServer(t, 30)
+	h := srv.Handler()
+
+	for i := 0; i < 3; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/visit", nil)
+		req.RemoteAddr = "127.0.0.1:1234"
+		req.Header.Set("CF-Connecting-IP", fmt.Sprintf("198.51.100.%d", 10+i))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("unknown visit failed: %d", rec.Code)
+		}
+	}
+
+	for i := 0; i < 2; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/visit", nil)
+		req.RemoteAddr = "127.0.0.1:1234"
+		req.Header.Set("CF-Connecting-IP", fmt.Sprintf("198.51.100.%d", 30+i))
+		req.Header.Set("CF-IPCountry", "T1")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("tor visit failed: %d", rec.Code)
+		}
+	}
+
+	deReq := httptest.NewRequest(http.MethodPost, "/api/visit", nil)
+	deReq.RemoteAddr = "127.0.0.1:1234"
+	deReq.Header.Set("CF-Connecting-IP", "198.51.100.50")
+	deReq.Header.Set("CloudFront-Viewer-Country", "DE")
+	deRec := httptest.NewRecorder()
+	h.ServeHTTP(deRec, deReq)
+	if deRec.Code != http.StatusOK {
+		t.Fatalf("DE visit failed: %d", deRec.Code)
+	}
+
+	getRec := httptest.NewRecorder()
+	h.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, "/api/visitors", nil))
+	var ledger VisitorLedgerResponse
+	if err := json.Unmarshal(getRec.Body.Bytes(), &ledger); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(ledger.Countries) != 3 || ledger.Countries[0].C != "DE" || ledger.Countries[1].C != "T1" || ledger.Countries[2].C != "??" {
+		t.Fatalf("unexpected country ordering: %+v", ledger.Countries)
+	}
+	if ledger.UnknownViews != 3 || ledger.UnknownUniques != 3 {
+		t.Fatalf("expected unknown 3/3, got %d/%d", ledger.UnknownViews, ledger.UnknownUniques)
+	}
+
+	exclRec := httptest.NewRecorder()
+	h.ServeHTTP(exclRec, httptest.NewRequest(http.MethodGet, "/api/visitors?exclude_unknown=1", nil))
+	var excl VisitorLedgerResponse
+	if err := json.Unmarshal(exclRec.Body.Bytes(), &excl); err != nil {
+		t.Fatalf("decode excl: %v", err)
+	}
+	if len(excl.Countries) != 2 || excl.Countries[0].C != "DE" || excl.Countries[1].C != "T1" {
+		t.Fatalf("unexpected exclude_unknown countries: %+v", excl.Countries)
+	}
+	if excl.Views != 6 || excl.UnknownViews != 3 {
+		t.Fatalf("unexpected totals with exclude_unknown: views=%d unknown=%d", excl.Views, excl.UnknownViews)
+	}
+}
+
+func TestIsPublicIPExcludesCGNATAndTestNets(t *testing.T) {
+	cases := []struct {
+		ip   string
+		want bool
+	}{
+		{"100.64.1.1", false},
+		{"192.0.2.55", false},
+		{"198.51.100.42", false},
+		{"203.0.113.10", false},
+		{"2001:db8::1", false},
+		{"1.1.1.1", true},
+	}
+	for _, tc := range cases {
+		got := IsPublicIP(net.ParseIP(tc.ip))
+		if got != tc.want {
+			t.Fatalf("IsPublicIP(%s) = %v, want %v", tc.ip, got, tc.want)
+		}
 	}
 }
 

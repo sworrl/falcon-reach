@@ -213,6 +213,62 @@
   border-color: var(--frx-state-border);
 }
 
+.frx-special-ico {
+  display: inline-block;
+  flex-shrink: 0;
+  vertical-align: -2px;
+}
+
+.frx-ico-tor {
+  color: #a78bfa;
+}
+
+.frx-ico-proxy {
+  color: #60a5fa;
+}
+
+.frx-ico-satellite {
+  color: #38bdf8;
+}
+
+.frx-ico-unknown {
+  color: var(--frx-muted);
+}
+
+.frx-chip-tor {
+  border-color: rgba(167, 139, 250, 0.36);
+}
+
+.frx-chip-proxy {
+  border-color: rgba(96, 165, 250, 0.34);
+}
+
+.frx-chip-satellite {
+  border-color: rgba(56, 189, 248, 0.34);
+}
+
+.frx-chip-unknown {
+  border-style: dashed;
+  opacity: 0.78;
+}
+
+.frx-root[data-frx-theme="light"] .frx-ico-tor {
+  color: #7c3aed;
+}
+
+.frx-root[data-frx-theme="light"] .frx-ico-proxy {
+  color: #2563eb;
+}
+
+.frx-root[data-frx-theme="light"] .frx-ico-satellite {
+  color: #0284c7;
+}
+
+.frx-unlocated-note {
+  color: var(--frx-muted);
+  font-size: 11px;
+}
+
 .frx-fl {
   height: 12px;
   width: auto;

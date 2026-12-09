@@ -28,6 +28,8 @@ export interface ShortStateStat {
   readonly views: number;
 }
 
+export type UnknownDisplayMode = 'trailing' | 'footnote' | 'hide';
+
 export interface VisitorLedgerData {
   readonly site?: string | undefined;
   readonly views: number;
@@ -42,6 +44,8 @@ export interface VisitorLedgerData {
   readonly d24_uniques: number;
   readonly d24_countries: readonly ShortCountryStat[];
   readonly d24_states: readonly ShortStateStat[];
+  readonly unknown_views?: number | undefined;
+  readonly unknown_uniques?: number | undefined;
 }
 
 export interface LivePresenceData {
@@ -65,6 +69,7 @@ export interface FalconReachOptions {
   readonly showSparkline?: boolean | undefined;
   readonly showCountryPills?: boolean | undefined;
   readonly showStatePills?: boolean | undefined;
+  readonly unknownDisplay?: UnknownDisplayMode | undefined;
   readonly defaultSparklinePinned?: boolean | undefined;
   readonly commercialLicenseKey?: string | undefined;
   readonly theme?: FalconReachTheme | undefined;

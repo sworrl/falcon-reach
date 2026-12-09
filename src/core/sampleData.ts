@@ -3,7 +3,6 @@
 import type { CountryStat, StateStat, TrafficBucket, VisitorLedgerData } from './types';
 
 const DEMO_COUNTRIES: readonly CountryStat[] = [
-  { c: '??', views: 4120, uniques: 3710 },
   { c: 'US', views: 2680, uniques: 1840 },
   { c: 'DE', views: 215, uniques: 184 },
   { c: 'GB', views: 192, uniques: 179 },
@@ -31,14 +30,15 @@ const DEMO_COUNTRIES: readonly CountryStat[] = [
   { c: 'TW', views: 12, uniques: 11 },
   { c: 'NZ', views: 11, uniques: 11 },
   { c: 'KR', views: 10, uniques: 9 },
+  { c: 'IL', views: 10, uniques: 9 },
   { c: 'SG', views: 8, uniques: 8 },
   { c: 'MX', views: 8, uniques: 8 },
   { c: 'RO', views: 8, uniques: 6 },
-  { c: 'IL', views: 10, uniques: 9 },
   { c: 'CL', views: 6, uniques: 6 },
   { c: 'ZA', views: 4, uniques: 3 },
-  { c: 'T1', views: 3, uniques: 2 },
   { c: 'UA', views: 2, uniques: 2 },
+  { c: 'T1', views: 3, uniques: 2 },
+  { c: '??', views: 18, uniques: 15 },
 ];
 
 const DEMO_STATES: readonly StateStat[] = [
@@ -99,8 +99,8 @@ export function createDemoVisitorData(nowUnix?: number): VisitorLedgerData {
 
   return {
     site: 'demo',
-    views: 8420,
-    uniques: 6914,
+    views: 4007,
+    uniques: 3022,
     today_views: 28,
     today_uniques: 21,
     since: Date.UTC(2026, 6, 15) / 1000,
@@ -121,5 +121,7 @@ export function createDemoVisitorData(nowUnix?: number): VisitorLedgerData {
       { s: 'CA', views: Math.max(1, Math.round(d24Views * 0.12)) },
       { s: 'TX', views: Math.max(1, Math.round(d24Views * 0.09)) },
     ],
+    unknown_views: 18,
+    unknown_uniques: 15,
   };
 }

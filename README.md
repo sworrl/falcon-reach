@@ -10,8 +10,9 @@ Standalone, privacy-first visitor map ledger and anonymous traffic telemetry sta
 - **Dynamic tangent loupe callout ([loupeGeometry.ts](src/core/loupeGeometry.ts))**: Measures live DOM bounds with `ResizeObserver` and solves exact upper and lower tangent lines connecting the US zoom ellipse to the US circle on the world map.
 - **24-hour 144-slice traffic sparkline ([VisitorSparkline.tsx](src/react/VisitorSparkline.tsx), [sparklineCanvas.ts](src/core/sparklineCanvas.ts))**: Inline 10-minute bucket sparkline that expands on hover or click into a pinned detail popover with views bars, peak marker, uniques overlay line, hover crosshair, and top 24h countries/states.
 - **Zero-framework vanilla mount + React bindings ([mountVanilla.ts](src/core/mountVanilla.ts), [FalconReachMap.tsx](src/react/FalconReachMap.tsx))**: Use `@falcontechnix/falcon-reach` in React 18/19 or mount directly into any static HTML page via `mountFalconReach()`.
-- **Primary Rust backend ([backends/rust/](backends/rust/))**: Axum + Tokio + bundled SQLite (WAL mode) server (`falcon-reach-server`) with edge geolocation header extraction, optional `ip-api.com` fallback, per-IP token bucket rate limiting, bot/prefetch filtering, `1x1` pixel beacon, live concurrent presence (`/api/live`), Prometheus `/metrics`, and bearer-authenticated `/api/export` and `/api/import`.
-- **Full-parity Go backup backend ([backends/go/](backends/go/))**: Pure-Go (`CGO_ENABLED=0` via `modernc.org/sqlite`) server and embeddable package (`github.com/sworrl/falcon-reach/backends/go`) with identical SQLite schema, `HMAC-SHA256` visitor ID derivation, JSON schema, and `FALCON_REACH_*` configuration.
+- **Special network badges and unlocated traffic handling ([geo.ts](src/core/geo.ts), [SpecialRegionIcon.tsx](src/react/SpecialRegionIcon.tsx))**: Sorts real ISO countries ahead of special network codes (`T1` rendered as `TOR` with an onion emblem, `A1` as `PROXY`, `A2` as `SAT`) and `??` rendered at the tail as `Unlocated` (configurable via `unknownDisplay="trailing" | "footnote" | "hide"`).
+- **Primary Rust backend ([backends/rust/](backends/rust/))**: Axum + Tokio + bundled SQLite (WAL mode) server (`falcon-reach-server`) with multi-CDN edge geolocation header extraction (Cloudflare, CloudFront, Fastly, Vercel, AppEngine), optional local MaxMind/DB-IP `.mmdb` lookup (`FALCON_REACH_GEOIP_MMDB`), rate-limited `ip-api.com` fallback (`FALCON_REACH_GEOIP_FALLBACK=auto`), per-IP token bucket rate limiting, bot/prefetch filtering, `1x1` pixel beacon, live concurrent presence (`/api/live`), Prometheus `/metrics`, and bearer-authenticated `/api/export` and `/api/import`.
+- **Full-parity Go backup backend ([backends/go/](backends/go/))**: Pure-Go (`CGO_ENABLED=0` via `modernc.org/sqlite` and `maxminddb-golang`) server and embeddable package (`github.com/sworrl/falcon-reach/backends/go`) with identical SQLite schema, `HMAC-SHA256` visitor ID derivation, JSON schema, and `FALCON_REACH_*` configuration.
 - **Three-size vector emblem set and footer notice ([brandMark.ts](src/core/brandMark.ts), [AttributionFooter.tsx](src/react/AttributionFooter.tsx))**: Progressive icons at `sm` (20px), `md` (40px), and `lg` (88px) plus a closed Shadow DOM attribution badge required under AGPL-3.0 Section 7(b) (overridable with a commercial key).
 
 ## Previews
@@ -110,7 +111,7 @@ Both backends read and write the exact same SQLite database schema and derive id
 | `/healthz` | `GET` | Liveness check returning `{"ok": true}` |
 | `/api/visit` | `POST` | Records an anonymous visit (`?site=slug` or JSON `{"site":"slug"}`) |
 | `/api/pixel.gif` | `GET` | Records an anonymous visit and returns a `1x1` transparent GIF (`Cache-Control: no-store`) |
-| `/api/visitors` | `GET` | Returns aggregate totals, country/US state breakdowns, 144 rolling 10-min buckets, and 24h stats (`?site=slug` or `?site=all`) |
+| `/api/visitors` | `GET` | Returns aggregate totals, country/US state breakdowns, 144 rolling 10-min buckets, 24h stats, and `unknown_views` (`?site=slug` or `?site=all`, optional `&exclude_unknown=1`) |
 | `/api/live` | `GET` | Updates 60s anonymous session presence (`?sid=<id>`) and returns `{"online": n, "others": n-1}` |
 | `/api/export` | `GET` | Exports visit rows as JSON (requires `Authorization: Bearer <FALCON_REACH_ADMIN_TOKEN>`) |
 | `/api/import` | `POST` | Bulk imports visit rows inside a transaction (requires bearer token) |
@@ -126,8 +127,9 @@ Both backends read and write the exact same SQLite database schema and derive id
 | `FALCON_REACH_SALT_MODE` | `static` | `static` (persistent uniques) or `daily` (UTC/local day rotation) |
 | `FALCON_REACH_TIMEZONE` | `UTC` | IANA timezone for `today_views` and `today_uniques` |
 | `FALCON_REACH_TRUST_PROXY_IPS` | `127.0.0.1,::1` | Comma-separated proxy peers allowed to supply forwarded IP headers |
-| `FALCON_REACH_TRUST_EDGE_HEADERS` | `true` | Read `CF-IPCountry`, `CF-Region-Code`, `X-Falcon-*`, or `X-Vercel-IP-*` |
-| `FALCON_REACH_GEOIP_FALLBACK` | `none` | `none` or `ip-api` (cached 24h in memory when edge headers are absent) |
+| `FALCON_REACH_TRUST_EDGE_HEADERS` | `true` | Read Cloudflare (`CF-IPCountry`, `CF-Region-Code`), CloudFront, Fastly, Vercel, AppEngine, or `X-Falcon-*` headers |
+| `FALCON_REACH_GEOIP_FALLBACK` | `auto` | `auto` (local `.mmdb` then rate-limited `ip-api.com`), `mmdb`, `ip-api`, or `none` |
+| `FALCON_REACH_GEOIP_MMDB` | unset | Optional path to local MaxMind GeoLite2 or DB-IP `.mmdb` file |
 | `FALCON_REACH_RATE_LIMIT_PER_MIN` | `60` | Per-IP token refill rate (`0` disables) |
 | `FALCON_REACH_RATE_LIMIT_BURST` | `20` | Per-IP token burst allowance |
 | `FALCON_REACH_DEDUP_SECS` | `0` | Optional `(site, uid)` deduplication window in seconds |
@@ -140,6 +142,13 @@ Both backends read and write the exact same SQLite database schema and derive id
 ## Privacy Design
 
 Raw visitor IP addresses are never written to SQLite, logs, or API responses. On ingestion, the server computes `HMAC-SHA256(salt, ip)` truncated to 16 lowercase hex characters to count distinct visitors while keeping only coarse country, US state/region, and optional city fields.
+
+## Cloudflare & Reverse Proxy Tips
+
+If you run behind Cloudflare and see missing US state data or unlocated (`??`) hits:
+
+1. In the Cloudflare dashboard for your zone, go to **Rules > Transform Rules > Managed Transforms** and enable **Add visitor location headers** so `CF-Region-Code` and `CF-IPCity` are sent alongside `CF-IPCountry`.
+2. Ensure your reverse proxy sets `X-Real-IP` / forwards `CF-Connecting-IP` from a peer listed in `FALCON_REACH_TRUST_PROXY_IPS` so `FALCON_REACH_GEOIP_FALLBACK=auto` (or a local `FALCON_REACH_GEOIP_MMDB` database) can resolve direct non-CDN requests and backfill missing US state codes.
 
 ## Deployer CLI & Containers
 

@@ -57,6 +57,8 @@ pub struct VisitorLedgerResponse {
     pub d24_uniques: i64,
     pub d24_countries: Vec<ShortCountryStat>,
     pub d24_states: Vec<ShortStateStat>,
+    pub unknown_views: i64,
+    pub unknown_uniques: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -203,14 +205,16 @@ impl VisitStore {
     pub fn get_visitors(
         &self,
         site_filter: Option<&str>,
+        exclude_unknown: bool,
         tz: Tz,
         now_unix: i64,
     ) -> Result<VisitorLedgerResponse, String> {
         let site_key = normalize_site_filter(site_filter);
+        let cache_key = format!("{site_key}|excl={exclude_unknown}");
 
         if !self.cache_ttl.is_zero() {
             if let Ok(guard) = self.cache.lock() {
-                if let Some(hit) = guard.get(&site_key) {
+                if let Some(hit) = guard.get(&cache_key) {
                     if Instant::now() < hit.expires_at {
                         return Ok(hit.payload.clone());
                     }
@@ -222,6 +226,7 @@ impl VisitStore {
         let cut = now_unix - 24 * 3600;
         let base = (now_unix / 600) * 600;
         let all_sites = site_key == "all";
+        let site_opt = if all_sites { None } else { Some(site_key.as_str()) };
 
         let conn = self.conn.lock().map_err(|_| "db mutex poisoned".to_string())?;
 
@@ -241,6 +246,22 @@ impl VisitStore {
             .map_err(|e| format!("totals query failed: {e}"))?
         };
 
+        let (unknown_views, unknown_uniques): (i64, i64) = if all_sites {
+            conn.query_row(
+                "SELECT COUNT(*), COUNT(DISTINCT uid) FROM visits WHERE country = '??'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|e| format!("unknown totals query failed: {e}"))?
+        } else {
+            conn.query_row(
+                "SELECT COUNT(*), COUNT(DISTINCT uid) FROM visits WHERE site = ?1 AND country = '??'",
+                params![&site_key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|e| format!("unknown totals query failed: {e}"))?
+        };
+
         let (today_views, today_uniques): (i64, i64) = if all_sites {
             conn.query_row(
                 "SELECT COUNT(*), COUNT(DISTINCT uid) FROM visits WHERE day = ?1",
@@ -257,9 +278,9 @@ impl VisitStore {
             .map_err(|e| format!("today query failed: {e}"))?
         };
 
-        let countries = query_countries(&conn, if all_sites { None } else { Some(&site_key) })?;
-        let us_states = query_states(&conn, if all_sites { None } else { Some(&site_key) })?;
-        let raw_buckets = query_buckets(&conn, if all_sites { None } else { Some(&site_key) }, cut)?;
+        let countries = query_countries(&conn, site_opt, exclude_unknown)?;
+        let us_states = query_states(&conn, site_opt)?;
+        let raw_buckets = query_buckets(&conn, site_opt, cut)?;
 
         let mut buckets = Vec::with_capacity(144);
         for i in 0..144 {
@@ -284,15 +305,13 @@ impl VisitStore {
             .map_err(|e| format!("d24 totals failed: {e}"))?
         };
 
-        let d24_countries =
-            query_d24_countries(&conn, if all_sites { None } else { Some(&site_key) }, cut)?;
-        let d24_states =
-            query_d24_states(&conn, if all_sites { None } else { Some(&site_key) }, cut)?;
+        let d24_countries = query_d24_countries(&conn, site_opt, cut, exclude_unknown)?;
+        let d24_states = query_d24_states(&conn, site_opt, cut)?;
 
         drop(conn);
 
         let payload = VisitorLedgerResponse {
-            site: site_key.clone(),
+            site: site_key,
             views,
             uniques,
             today_views,
@@ -305,12 +324,14 @@ impl VisitStore {
             d24_uniques,
             d24_countries,
             d24_states,
+            unknown_views,
+            unknown_uniques,
         };
 
         if !self.cache_ttl.is_zero() {
             if let Ok(mut guard) = self.cache.lock() {
                 guard.insert(
-                    site_key,
+                    cache_key,
                     CachedLedger {
                         payload: payload.clone(),
                         expires_at: Instant::now() + self.cache_ttl,
@@ -347,12 +368,21 @@ fn row_to_visit(row: &rusqlite::Row<'_>) -> rusqlite::Result<VisitRecord> {
     })
 }
 
-fn query_countries(conn: &Connection, site: Option<&str>) -> Result<Vec<CountryStat>, String> {
+const COUNTRY_ORDER_BY: &str =
+    "CASE WHEN country = '??' THEN 2 WHEN country IN ('T1','A1','A2','O1') THEN 1 ELSE 0 END ASC, COUNT(*) DESC";
+
+fn query_countries(
+    conn: &Connection,
+    site: Option<&str>,
+    exclude_unknown: bool,
+) -> Result<Vec<CountryStat>, String> {
     let mut out = Vec::new();
+    let unknown_clause = if exclude_unknown { "country != '??'" } else { "1=1" };
     if let Some(s) = site {
-        let mut stmt = conn
-            .prepare("SELECT country, COUNT(*), COUNT(DISTINCT uid) FROM visits WHERE site = ?1 GROUP BY country ORDER BY 2 DESC")
-            .map_err(|e| format!("countries query failed: {e}"))?;
+        let sql = format!(
+            "SELECT country, COUNT(*), COUNT(DISTINCT uid) FROM visits WHERE site = ?1 AND {unknown_clause} GROUP BY country ORDER BY {COUNTRY_ORDER_BY}"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| format!("countries query failed: {e}"))?;
         let rows = stmt
             .query_map(params![s], |r| {
                 Ok(CountryStat {
@@ -366,9 +396,10 @@ fn query_countries(conn: &Connection, site: Option<&str>) -> Result<Vec<CountryS
             out.push(r.map_err(|e| format!("country row failed: {e}"))?);
         }
     } else {
-        let mut stmt = conn
-            .prepare("SELECT country, COUNT(*), COUNT(DISTINCT uid) FROM visits GROUP BY country ORDER BY 2 DESC")
-            .map_err(|e| format!("countries query failed: {e}"))?;
+        let sql = format!(
+            "SELECT country, COUNT(*), COUNT(DISTINCT uid) FROM visits WHERE {unknown_clause} GROUP BY country ORDER BY {COUNTRY_ORDER_BY}"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| format!("countries query failed: {e}"))?;
         let rows = stmt
             .query_map([], |r| {
                 Ok(CountryStat {
@@ -434,7 +465,9 @@ fn query_buckets(
             .prepare("SELECT (ts / 600) * 600 AS b, COUNT(*), COUNT(DISTINCT uid) FROM visits WHERE site = ?1 AND ts >= ?2 GROUP BY b")
             .map_err(|e| format!("buckets query failed: {e}"))?;
         let rows = stmt
-            .query_map(params![s, cut], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))
+            .query_map(params![s, cut], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+            })
             .map_err(|e| format!("buckets map failed: {e}"))?;
         for r in rows {
             let (b, v, u) = r.map_err(|e| format!("bucket row failed: {e}"))?;
@@ -445,7 +478,9 @@ fn query_buckets(
             .prepare("SELECT (ts / 600) * 600 AS b, COUNT(*), COUNT(DISTINCT uid) FROM visits WHERE ts >= ?1 GROUP BY b")
             .map_err(|e| format!("buckets query failed: {e}"))?;
         let rows = stmt
-            .query_map(params![cut], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))
+            .query_map(params![cut], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+            })
             .map_err(|e| format!("buckets map failed: {e}"))?;
         for r in rows {
             let (b, v, u) = r.map_err(|e| format!("bucket row failed: {e}"))?;
@@ -459,12 +494,15 @@ fn query_d24_countries(
     conn: &Connection,
     site: Option<&str>,
     cut: i64,
+    exclude_unknown: bool,
 ) -> Result<Vec<ShortCountryStat>, String> {
     let mut out = Vec::new();
+    let unknown_clause = if exclude_unknown { "country != '??'" } else { "1=1" };
     if let Some(s) = site {
-        let mut stmt = conn
-            .prepare("SELECT country, COUNT(*) FROM visits WHERE site = ?1 AND ts >= ?2 GROUP BY country ORDER BY 2 DESC LIMIT 5")
-            .map_err(|e| format!("d24 countries failed: {e}"))?;
+        let sql = format!(
+            "SELECT country, COUNT(*) FROM visits WHERE site = ?1 AND ts >= ?2 AND {unknown_clause} GROUP BY country ORDER BY {COUNTRY_ORDER_BY} LIMIT 5"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| format!("d24 countries failed: {e}"))?;
         let rows = stmt
             .query_map(params![s, cut], |r| {
                 Ok(ShortCountryStat {
@@ -477,9 +515,10 @@ fn query_d24_countries(
             out.push(r.map_err(|e| format!("d24 country row failed: {e}"))?);
         }
     } else {
-        let mut stmt = conn
-            .prepare("SELECT country, COUNT(*) FROM visits WHERE ts >= ?1 GROUP BY country ORDER BY 2 DESC LIMIT 5")
-            .map_err(|e| format!("d24 countries failed: {e}"))?;
+        let sql = format!(
+            "SELECT country, COUNT(*) FROM visits WHERE ts >= ?1 AND {unknown_clause} GROUP BY country ORDER BY {COUNTRY_ORDER_BY} LIMIT 5"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| format!("d24 countries failed: {e}"))?;
         let rows = stmt
             .query_map(params![cut], |r| {
                 Ok(ShortCountryStat {

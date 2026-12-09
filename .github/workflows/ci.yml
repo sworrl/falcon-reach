@@ -65,17 +65,17 @@ jobs:
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" \
-              dist/runtime/manifest.json \
               dist/runtime/falcon-reach-runtime.js \
               dist/runtime/falcon-reach-runtime.css \
               dist/runtime/falcon-reach-runtime.tar.gz \
               --clobber
+            gh release upload "$TAG" dist/runtime/manifest.json --clobber
           else
             gh release create "$TAG" \
-              dist/runtime/manifest.json \
               dist/runtime/falcon-reach-runtime.js \
               dist/runtime/falcon-reach-runtime.css \
               dist/runtime/falcon-reach-runtime.tar.gz \
+              dist/runtime/manifest.json \
               --title "$TITLE" \
               --notes "Automated verified runtime build for commit ${GITHUB_SHA}."
           fi

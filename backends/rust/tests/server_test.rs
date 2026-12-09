@@ -2,8 +2,10 @@
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use falcon_reach_server::{build_router, AppState, ServerConfig, VisitorLedgerResponse};
+use falcon_reach_server::geo::is_public_ip;
+use falcon_reach_server::{build_router, AppState, GeoIpFallback, ServerConfig, VisitorLedgerResponse};
 use rusqlite::Connection;
+use std::net::IpAddr;
 use tempfile::TempDir;
 use tower::ServiceExt;
 
@@ -11,6 +13,7 @@ fn test_state(dir: &TempDir, rate_per_min: u32, burst: u32) -> AppState {
     let mut cfg = ServerConfig::default();
     cfg.db_path = dir.path().join("reach.sqlite");
     cfg.hash_salt = "test-salt-value".to_string();
+    cfg.geoip_fallback = GeoIpFallback::None;
     cfg.rate_limit_per_min = rate_per_min;
     cfg.rate_limit_burst = burst;
     cfg.cache_ttl_secs = 0;
@@ -70,9 +73,98 @@ async fn records_visit_hashes_ip_and_normalizes_state() {
     assert_eq!(ledger.site, "docs");
     assert_eq!(ledger.views, 1);
     assert_eq!(ledger.uniques, 1);
+    assert_eq!(ledger.unknown_views, 0);
+    assert_eq!(ledger.unknown_uniques, 0);
     assert_eq!(ledger.buckets.len(), 144);
     assert_eq!(ledger.countries[0].c, "US");
     assert_eq!(ledger.us_states[0].s, "VA");
+}
+
+#[tokio::test]
+async fn orders_countries_before_tor_and_unknown_and_supports_exclude_unknown() {
+    let dir = TempDir::new().unwrap();
+    let state = test_state(&dir, 60, 30);
+    let app = build_router(state);
+
+    // 3 unlocated hits
+    for i in 0..3 {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/visit")
+            .header("cf-connecting-ip", format!("198.51.100.{}", 10 + i))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+    }
+
+    // 2 Tor hits
+    for i in 0..2 {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/visit")
+            .header("cf-connecting-ip", format!("198.51.100.{}", 30 + i))
+            .header("cf-ipcountry", "T1")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+    }
+
+    // 1 CloudFront DE hit
+    let de_req = Request::builder()
+        .method("POST")
+        .uri("/api/visit")
+        .header("cf-connecting-ip", "198.51.100.50")
+        .header("cloudfront-viewer-country", "DE")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(app.clone().oneshot(de_req).await.unwrap().status(), StatusCode::OK);
+
+    // Default /api/visitors orders real ISO -> T1 -> ??
+    let resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/api/visitors").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    let ledger: VisitorLedgerResponse = serde_json::from_slice(&bytes).unwrap();
+    let codes: Vec<&str> = ledger.countries.iter().map(|x| x.c.as_str()).collect();
+    assert_eq!(codes, vec!["DE", "T1", "??"]);
+    assert_eq!(ledger.unknown_views, 3);
+    assert_eq!(ledger.unknown_uniques, 3);
+
+    // ?exclude_unknown=1 omits ?? from countries while keeping totals
+    let excl_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/visitors?exclude_unknown=1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let excl_bytes = axum::body::to_bytes(excl_resp.into_body(), 1024 * 1024).await.unwrap();
+    let excl_ledger: VisitorLedgerResponse = serde_json::from_slice(&excl_bytes).unwrap();
+    let excl_codes: Vec<&str> = excl_ledger.countries.iter().map(|x| x.c.as_str()).collect();
+    assert_eq!(excl_codes, vec!["DE", "T1"]);
+    assert_eq!(excl_ledger.views, 6);
+    assert_eq!(excl_ledger.unknown_views, 3);
+}
+
+#[test]
+fn public_ip_filter_excludes_cgnat_and_test_nets() {
+    let cgnat: IpAddr = "100.64.1.1".parse().unwrap();
+    let test_net1: IpAddr = "192.0.2.55".parse().unwrap();
+    let test_net2: IpAddr = "198.51.100.42".parse().unwrap();
+    let test_net3: IpAddr = "203.0.113.10".parse().unwrap();
+    let public_v4: IpAddr = "1.1.1.1".parse().unwrap();
+    let doc_v6: IpAddr = "2001:db8::1".parse().unwrap();
+
+    assert!(!is_public_ip(cgnat));
+    assert!(!is_public_ip(test_net1));
+    assert!(!is_public_ip(test_net2));
+    assert!(!is_public_ip(test_net3));
+    assert!(!is_public_ip(doc_v6));
+    assert!(is_public_ip(public_v4));
 }
 
 #[tokio::test]

@@ -15,8 +15,10 @@ pub enum SaltMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GeoIpFallback {
-    None,
+    Auto,
+    Mmdb,
     IpApi,
+    None,
 }
 
 #[derive(Debug, Clone)]
@@ -29,6 +31,7 @@ pub struct ServerConfig {
     pub trust_proxy_ips: HashSet<IpAddr>,
     pub trust_edge_headers: bool,
     pub geoip_fallback: GeoIpFallback,
+    pub geoip_mmdb: Option<PathBuf>,
     pub rate_limit_per_min: u32,
     pub rate_limit_burst: u32,
     pub dedup_secs: u64,
@@ -52,7 +55,8 @@ impl Default for ServerConfig {
             timezone: chrono_tz::UTC,
             trust_proxy_ips,
             trust_edge_headers: true,
-            geoip_fallback: GeoIpFallback::None,
+            geoip_fallback: GeoIpFallback::Auto,
+            geoip_mmdb: None,
             rate_limit_per_min: 60,
             rate_limit_burst: 20,
             dedup_secs: 0,
@@ -107,9 +111,17 @@ impl ServerConfig {
         }
         if let Ok(v) = std::env::var("FALCON_REACH_GEOIP_FALLBACK") {
             cfg.geoip_fallback = match v.trim().to_ascii_lowercase().as_str() {
+                "auto" => GeoIpFallback::Auto,
+                "mmdb" => GeoIpFallback::Mmdb,
                 "ip-api" | "ipapi" => GeoIpFallback::IpApi,
-                _ => GeoIpFallback::None,
+                "none" | "off" | "false" => GeoIpFallback::None,
+                _ => GeoIpFallback::Auto,
             };
+        }
+        if let Ok(v) = std::env::var("FALCON_REACH_GEOIP_MMDB") {
+            if !v.trim().is_empty() {
+                cfg.geoip_mmdb = Some(PathBuf::from(v.trim()));
+            }
         }
         if let Ok(v) = std::env::var("FALCON_REACH_RATE_LIMIT_PER_MIN") {
             if let Ok(n) = v.trim().parse::<u32>() {

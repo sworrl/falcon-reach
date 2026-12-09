@@ -1,21 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import {
-  FRX_BRAND_ADDENDUM,
-  FRX_BRAND_NAME,
-  FRX_BRAND_URL,
-  FRX_REPO_URL,
-  getBrandIconSvg,
-  verifyCommercialLicenseKey,
-} from './brandMark';
+import { registerFalconReachAttribution } from './brandMark';
 import { FalconReachClient } from './client';
 import {
   formatUtcDate,
   getCountryName,
   getFlagUrl,
+  getSpecialRegionIconSvg,
+  getSpecialRegionMeta,
   getStateName,
   getUsStateFlagUrl,
   normalizeAssetBase,
+  partitionCountryStats,
   resolveWorldSvgId,
   usDenseStarsOpacity,
   usStarsOpacity,
@@ -35,13 +31,6 @@ export interface FalconReachHandle {
 }
 
 let instanceCounter = 0;
-
-const GLOBE_SVG =
-  '<svg class="frx-globe" viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">' +
-  '<circle cx="8" cy="8" r="6.2" stroke="currentColor" stroke-width="1.2"/>' +
-  '<ellipse cx="8" cy="8" rx="2.9" ry="6.2" stroke="currentColor" stroke-width="1"/>' +
-  '<path d="M2 8h12M3 4.8h10M3 11.2h10" stroke="currentColor" stroke-width="1"/>' +
-  '</svg>';
 
 function esc(raw: string): string {
   return String(raw).replace(/[&<>"]/g, (ch) => {
@@ -178,6 +167,7 @@ export function mountFalconReach(
   let hoverBucketIdx: number | null = null;
   let resizeObs: ResizeObserver | null = null;
   let pollTimer: number | null = null;
+  let attribHandle: { updateTheme: (nextDark: boolean) => void; unregister: () => void } | null = null;
 
   const root = document.createElement('section');
   root.className = 'frx-root';
@@ -282,14 +272,22 @@ export function mountFalconReach(
     const showSpark = options.showSparkline !== false && data.buckets.length > 0;
     const showCountries = options.showCountryPills !== false && data.countries.length > 0;
     const showStates = options.showStatePills !== false && data.us_states.length > 0;
+    const unknownDisplay = options.unknownDisplay ?? 'trailing';
+    const partitioned = partitionCountryStats(data.countries, unknownDisplay);
+    const unlocatedViews = partitioned.unknown?.views ?? data.unknown_views ?? 0;
 
-    const countryChips = data.countries
+    const countryChips = partitioned.chips
       .map((c) => {
         const fl = getFlagUrl(c.c, assetBase);
-        const flagHtml = fl ? `<img class="frx-fl" src="${esc(fl)}" alt="" loading="lazy">` : GLOBE_SVG;
+        const special = getSpecialRegionMeta(c.c);
+        const flagHtml = fl
+          ? `<img class="frx-fl" src="${esc(fl)}" alt="" loading="lazy">`
+          : getSpecialRegionIconSvg(special?.kind ?? 'other');
+        const chipCls = special ? `frx-chip frx-tnum frx-chip-${special.kind}` : 'frx-chip frx-tnum';
+        const label = special ? special.label : c.c;
         return (
-          `<span class="frx-chip frx-tnum" title="${esc(getCountryName(c.c))} · ${c.views.toLocaleString()} views · ${c.uniques.toLocaleString()} unique">` +
-          `${flagHtml} ${esc(c.c)} <b>${c.views.toLocaleString()}</b><i>${c.uniques.toLocaleString()}</i></span>`
+          `<span class="${chipCls}" title="${esc(getCountryName(c.c))} · ${c.views.toLocaleString()} views · ${c.uniques.toLocaleString()} unique">` +
+          `${flagHtml} ${esc(label)} <b>${c.views.toLocaleString()}</b><i>${c.uniques.toLocaleString()}</i></span>`
         );
       })
       .join('');
@@ -311,6 +309,13 @@ export function mountFalconReach(
     const d24Places = data.d24_countries
       .map((c) => {
         const fl = getFlagUrl(c.c, assetBase);
+        const special = getSpecialRegionMeta(c.c);
+        const ico = fl
+          ? `<img class="frx-fl" src="${esc(fl)}" alt="">`
+          : special
+            ? getSpecialRegionIconSvg(special.kind)
+            : '';
+        const label = special ? special.label : c.c;
         const statesInline =
           c.c === 'US'
             ? data.d24_states
@@ -323,29 +328,23 @@ export function mountFalconReach(
             : '';
         return (
           `<span class="frx-pl">` +
-          (fl ? `<img class="frx-fl" src="${esc(fl)}" alt="">` : '') +
-          `<b>${esc(c.c)}</b> ${c.views}` +
+          ico +
+          `<b>${esc(label)}</b> ${c.views}` +
           (statesInline ? `<span class="frx-st-inline">${statesInline}</span>` : '') +
           `</span>`
         );
       })
       .join('');
 
-    const showAttrib = !verifyCommercialLicenseKey(
-      options.commercialLicenseKey,
-      typeof window !== 'undefined' ? window.location.hostname : undefined,
-    );
-    const isLight = options.theme === 'light';
-    const attribHtml = showAttrib
-      ? `<div class="frx-attrib-wrap">` +
-        `<a class="frx-attrib-brand" href="${FRX_BRAND_URL}" target="_blank" rel="noopener noreferrer">` +
-        `${getBrandIconSvg('sm', { theme: isLight ? 'light' : 'dark' })}` +
-        `<span><b>${FRX_BRAND_NAME}</b> <span class="frx-muted">${FRX_BRAND_ADDENDUM}</span></span>` +
-        `</a>` +
-        `<span class="frx-attrib-sep" aria-hidden="true">/</span>` +
-        `<a class="frx-attrib-lic" href="${FRX_REPO_URL}" target="_blank" rel="noopener noreferrer">AGPL-3.0</a>` +
-        `</div>`
-      : '';
+    const isDarkTheme = options.theme !== 'light';
+    if (!attribHandle) {
+      attribHandle = registerFalconReachAttribution({
+        commercialLicenseKey: options.commercialLicenseKey,
+        isDark: isDarkTheme,
+      });
+    } else {
+      attribHandle.updateTheme(isDarkTheme);
+    }
 
     root.innerHTML =
       `<div class="frx-viz">` +
@@ -355,6 +354,9 @@ export function mountFalconReach(
       `<b>${data.views.toLocaleString()}</b> views · ` +
       `<b>${data.uniques.toLocaleString()}</b> visitors · ` +
       `today <b>${data.today_views.toLocaleString()}</b>/<b>${data.today_uniques.toLocaleString()}</b>` +
+      (unknownDisplay === 'footnote' && unlocatedViews > 0
+        ? ` <span class="frx-unlocated-note">· ${unlocatedViews.toLocaleString()} unlocated</span>`
+        : '') +
       (sinceStr ? ` <span class="frx-since">· counting since ${esc(sinceStr)}</span>` : '') +
       `</span>` +
       (showSpark
@@ -388,7 +390,6 @@ export function mountFalconReach(
       (showStates
         ? `<div class="frx-row frx-row-us"><span class="frx-lab frx-mono"><img class="frx-fl" src="${esc(assetBase)}/flags/us.png" alt="US"> by state</span>${stateChips}</div>`
         : '') +
-      attribHtml +
       `</div>`;
 
     const mini = root.querySelector('.frx-mini') as HTMLCanvasElement | null;
@@ -499,6 +500,8 @@ export function mountFalconReach(
     refresh,
     destroy() {
       destroyed = true;
+      attribHandle?.unregister();
+      attribHandle = null;
       resizeObs?.disconnect();
       if (pollTimer !== null && typeof window !== 'undefined') {
         window.clearInterval(pollTimer);

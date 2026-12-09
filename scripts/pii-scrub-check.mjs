@@ -76,7 +76,35 @@ const BINARY_MARKERS = [
   Buffer.from('Falcon'),
 ];
 
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const PNG_META_CHUNKS = new Set(['tEXt', 'iTXt', 'zTXt', 'eXIf']);
+
 const findings = [];
+
+function scanPngMetadata(buf, rel) {
+  if (buf.length < 8 || !buf.subarray(0, 8).equals(PNG_SIGNATURE)) {
+    findings.push(`${rel}: invalid PNG signature`);
+    return;
+  }
+  let offset = 8;
+  while (offset + 12 <= buf.length) {
+    const length = buf.readUInt32BE(offset);
+    const type = buf.subarray(offset + 4, offset + 8).toString('ascii');
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + length;
+    if (dataEnd + 4 > buf.length) break;
+    if (PNG_META_CHUNKS.has(type)) {
+      const payload = buf.subarray(dataStart, dataEnd);
+      for (const marker of BINARY_MARKERS) {
+        if (payload.includes(marker)) {
+          findings.push(`${rel}: PNG ${type} metadata marker "${marker.toString()}"`);
+        }
+      }
+    }
+    offset = dataEnd + 4;
+    if (type === 'IEND') break;
+  }
+}
 
 function scanDir(dir) {
   for (const entry of readdirSync(dir)) {
@@ -92,7 +120,11 @@ function scanDir(dir) {
     if (rel === 'scripts/pii-scrub-check.mjs') continue;
 
     const ext = extname(entry).toLowerCase();
-    if (ext === '.jpg' || ext === '.jpeg' || ext === '.png') {
+    if (ext === '.png') {
+      scanPngMetadata(readFileSync(full), rel);
+      continue;
+    }
+    if (ext === '.jpg' || ext === '.jpeg') {
       const buf = readFileSync(full);
       for (const marker of BINARY_MARKERS) {
         if (buf.includes(marker)) {

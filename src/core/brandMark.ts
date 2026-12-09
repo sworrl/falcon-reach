@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+import { detectAttributionDarkMode, registerFtAttribution } from './attributionRegistry';
+
 export const FRX_BRAND_NAME = 'FalconReach';
 export const FRX_BRAND_ADDENDUM = 'by Falcon Technix';
 export const FRX_BRAND_FULL = 'FalconReach by Falcon Technix';
@@ -161,4 +163,48 @@ export function verifyCommercialLicenseKey(
   if (!hostname) return true;
   const cleanHost = hostname.toUpperCase().replace(/[^A-Z0-9]/g, '');
   return cleanHost.includes(hostTag) || hostTag === 'FALCONTECHNIX';
+}
+
+export interface FalconReachAttributionOptions {
+  readonly commercialLicenseKey?: string | undefined;
+  readonly isDark?: boolean | undefined;
+}
+
+export interface AttributionHandle {
+  updateTheme: (nextDark: boolean) => void;
+  unregister: () => void;
+}
+
+/**
+ * Registers FalconReach into the shared Falcon Technix sister attribution pill
+ * (`__FT_ATTRIBUTION_REGISTRY__`). Safe to call from React, Svelte, or vanilla apps.
+ */
+export function registerFalconReachAttribution(
+  options: FalconReachAttributionOptions = {},
+): AttributionHandle {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return { updateTheme: () => {}, unregister: () => {} };
+  }
+  if (verifyCommercialLicenseKey(options.commercialLicenseKey, window.location.hostname)) {
+    return { updateTheme: () => {}, unregister: () => {} };
+  }
+
+  const dark = options.isDark ?? detectAttributionDarkMode();
+  return registerFtAttribution(
+    {
+      id: 'falcon-reach',
+      order: 20,
+      name: FRX_BRAND_NAME,
+      brandUrl: FRX_BRAND_URL,
+      repoUrl: FRX_REPO_URL,
+      licenseLabel: 'AGPL-3.0',
+      accentDark: '#ffb454',
+      accentLight: '#b45309',
+      borderDark: 'rgba(216, 150, 67, 0.28)',
+      borderLight: 'rgba(217, 119, 6, 0.24)',
+      legacyHostAttr: 'data-frx-attribution-host',
+      getIconSvg: (iconTheme) => getBrandIconSvg('sm', { theme: iconTheme }),
+    },
+    dark,
+  );
 }

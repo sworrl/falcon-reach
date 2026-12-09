@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::config::GeoIpFallback;
 use axum::http::HeaderMap;
 use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use sha2::Sha256;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,34 +20,146 @@ pub struct ResolvedGeo {
     pub city: String,
 }
 
+impl Default for ResolvedGeo {
+    fn default() -> Self {
+        Self {
+            country: "??".to_string(),
+            region: String::new(),
+            city: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum GeoCacheState {
+    Hit(ResolvedGeo),
+    Miss,
+}
+
 #[derive(Debug, Clone)]
 struct GeoCacheEntry {
-    geo: ResolvedGeo,
+    state: GeoCacheState,
     fetched_at: Instant,
+}
+
+struct OutboundLimiter {
+    tokens: f64,
+    last: Instant,
+}
+
+#[derive(Deserialize)]
+struct MmdbCountryBlock {
+    iso_code: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MmdbSubdivision {
+    iso_code: Option<String>,
+    names: Option<HashMap<String, String>>,
+}
+
+#[derive(Deserialize)]
+struct MmdbCityBlock {
+    names: Option<HashMap<String, String>>,
+}
+
+#[derive(Deserialize)]
+struct MmdbRecord {
+    country: Option<MmdbCountryBlock>,
+    registered_country: Option<MmdbCountryBlock>,
+    subdivisions: Option<Vec<MmdbSubdivision>>,
+    city: Option<MmdbCityBlock>,
 }
 
 #[derive(Clone)]
 pub struct GeoResolver {
     client: reqwest::Client,
+    mmdb: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
     cache: Arc<Mutex<HashMap<String, GeoCacheEntry>>>,
+    ipapi_limiter: Arc<Mutex<OutboundLimiter>>,
 }
 
 impl Default for GeoResolver {
     fn default() -> Self {
-        Self::new()
+        Self::new(None).expect("GeoResolver without mmdb never fails")
     }
 }
 
 impl GeoResolver {
-    pub fn new() -> Self {
+    pub fn new(mmdb_path: Option<&Path>) -> Result<Self, String> {
+        let mmdb = match mmdb_path {
+            Some(path) => {
+                let reader = maxminddb::Reader::open_readfile(path)
+                    .map_err(|e| format!("failed to open MMDB {}: {e}", path.display()))?;
+                Some(Arc::new(reader))
+            }
+            None => None,
+        };
+
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(2))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        Self {
+
+        Ok(Self {
             client,
+            mmdb,
             cache: Arc::new(Mutex::new(HashMap::new())),
+            ipapi_limiter: Arc::new(Mutex::new(OutboundLimiter {
+                tokens: 40.0,
+                last: Instant::now(),
+            })),
+        })
+    }
+
+    pub fn lookup_mmdb(&self, ip: &str) -> Option<ResolvedGeo> {
+        let reader = self.mmdb.as_ref()?;
+        let parsed: IpAddr = ip.parse().ok()?;
+        if !is_public_ip(parsed) {
+            return None;
         }
+        let rec: MmdbRecord = reader.lookup(parsed).ok()?;
+        let raw_cc = rec
+            .country
+            .as_ref()
+            .and_then(|c| c.iso_code.as_deref())
+            .or_else(|| {
+                rec.registered_country
+                    .as_ref()
+                    .and_then(|c| c.iso_code.as_deref())
+            })?;
+        let country = normalize_country(raw_cc);
+        if country == "??" {
+            return None;
+        }
+
+        let sub = rec.subdivisions.as_ref().and_then(|s| s.first());
+        let raw_region = sub
+            .and_then(|s| s.iso_code.as_deref())
+            .or_else(|| {
+                sub.and_then(|s| s.names.as_ref())
+                    .and_then(|m| m.get("en").map(String::as_str))
+            })
+            .unwrap_or("");
+        let region = if country == "US" {
+            normalize_us_state(raw_region).unwrap_or_default()
+        } else {
+            truncate_chars(raw_region.trim(), 16).to_ascii_uppercase()
+        };
+
+        let city = rec
+            .city
+            .as_ref()
+            .and_then(|c| c.names.as_ref())
+            .and_then(|m| m.get("en"))
+            .map(|s| truncate_chars(s.trim(), 60))
+            .unwrap_or_default();
+
+        Some(ResolvedGeo {
+            country,
+            region,
+            city,
+        })
     }
 
     pub async fn lookup_ip_api(&self, ip: &str) -> Option<ResolvedGeo> {
@@ -57,10 +171,23 @@ impl GeoResolver {
         {
             let guard = self.cache.lock().ok()?;
             if let Some(hit) = guard.get(ip) {
-                if hit.fetched_at.elapsed() < Duration::from_secs(86_400) {
-                    return Some(hit.geo.clone());
+                match &hit.state {
+                    GeoCacheState::Hit(geo) => {
+                        if hit.fetched_at.elapsed() < Duration::from_secs(86_400) {
+                            return Some(geo.clone());
+                        }
+                    }
+                    GeoCacheState::Miss => {
+                        if hit.fetched_at.elapsed() < Duration::from_secs(3_600) {
+                            return None;
+                        }
+                    }
                 }
             }
+        }
+
+        if !self.take_ipapi_token() {
+            return None;
         }
 
         #[derive(Deserialize)]
@@ -77,50 +204,130 @@ impl GeoResolver {
         let url = format!(
             "http://ip-api.com/json/{ip}?fields=status,countryCode,region,regionName,city"
         );
-        let resp = self.client.get(url).send().await.ok()?;
-        if !resp.status().is_success() {
-            return None;
+        let fetched = async {
+            let resp = self.client.get(url).send().await.ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let body: IpApiResp = resp.json().await.ok()?;
+            if body.status != "success" {
+                return None;
+            }
+            let country = normalize_country(body.country_code.as_deref().unwrap_or(""));
+            if country == "??" {
+                return None;
+            }
+            let region_raw = body
+                .region
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or(body.region_name.as_deref())
+                .unwrap_or("");
+            let region = if country == "US" {
+                normalize_us_state(region_raw).unwrap_or_default()
+            } else {
+                truncate_chars(region_raw.trim(), 16).to_ascii_uppercase()
+            };
+            let city = truncate_chars(body.city.as_deref().unwrap_or("").trim(), 60);
+            Some(ResolvedGeo {
+                country,
+                region,
+                city,
+            })
         }
-        let body: IpApiResp = resp.json().await.ok()?;
-        if body.status != "success" {
-            return None;
-        }
-
-        let country = normalize_country(body.country_code.as_deref().unwrap_or(""));
-        let region_raw = body
-            .region
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .or(body.region_name.as_deref())
-            .unwrap_or("");
-        let region = if country == "US" {
-            normalize_us_state(region_raw).unwrap_or_default()
-        } else {
-            truncate_chars(region_raw.trim(), 16).to_ascii_uppercase()
-        };
-        let city = truncate_chars(body.city.as_deref().unwrap_or("").trim(), 60);
-
-        let geo = ResolvedGeo {
-            country,
-            region,
-            city,
-        };
+        .await;
 
         if let Ok(mut guard) = self.cache.lock() {
             if guard.len() > 20_000 {
                 guard.clear();
             }
+            let state = match &fetched {
+                Some(geo) => GeoCacheState::Hit(geo.clone()),
+                None => GeoCacheState::Miss,
+            };
             guard.insert(
                 ip.to_string(),
                 GeoCacheEntry {
-                    geo: geo.clone(),
+                    state,
                     fetched_at: Instant::now(),
                 },
             );
         }
 
-        Some(geo)
+        fetched
     }
+
+    pub async fn resolve_missing(
+        &self,
+        ip: &str,
+        mode: GeoIpFallback,
+        mut cur: ResolvedGeo,
+    ) -> ResolvedGeo {
+        if is_special_network_code(&cur.country) {
+            return cur;
+        }
+        if !needs_geo_lookup(&cur) {
+            return cur;
+        }
+        let Ok(parsed) = ip.parse::<IpAddr>() else {
+            return cur;
+        };
+        if !is_public_ip(parsed) {
+            return cur;
+        }
+
+        if let Some(mmdb_geo) = self.lookup_mmdb(ip) {
+            merge_geo(&mut cur, mmdb_geo);
+        }
+
+        if !needs_geo_lookup(&cur) {
+            return cur;
+        }
+
+        if matches!(mode, GeoIpFallback::Auto | GeoIpFallback::IpApi) {
+            if let Some(api_geo) = self.lookup_ip_api(ip).await {
+                merge_geo(&mut cur, api_geo);
+            }
+        }
+
+        cur
+    }
+
+    fn take_ipapi_token(&self) -> bool {
+        let Ok(mut lim) = self.ipapi_limiter.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        let elapsed = now.duration_since(lim.last).as_secs_f64();
+        lim.tokens = (lim.tokens + elapsed * (40.0 / 60.0)).min(40.0);
+        lim.last = now;
+        if lim.tokens >= 1.0 {
+            lim.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn needs_geo_lookup(geo: &ResolvedGeo) -> bool {
+    geo.country == "??" || (geo.country == "US" && geo.region.is_empty())
+}
+
+fn merge_geo(dst: &mut ResolvedGeo, src: ResolvedGeo) {
+    if dst.country == "??" && src.country != "??" {
+        dst.country = src.country;
+    }
+    if dst.region.is_empty() && !src.region.is_empty() {
+        dst.region = src.region;
+    }
+    if dst.city.is_empty() && !src.city.is_empty() {
+        dst.city = src.city;
+    }
+}
+
+pub fn is_special_network_code(code: &str) -> bool {
+    matches!(code, "T1" | "A1" | "A2" | "O1")
 }
 
 pub fn extract_client_ip(
@@ -154,29 +361,58 @@ pub fn extract_client_ip(
 }
 
 pub fn extract_edge_geo(headers: &HeaderMap) -> ResolvedGeo {
-    let country_raw = header_str(headers, "x-falcon-country")
-        .or_else(|| header_str(headers, "cf-ipcountry"))
-        .or_else(|| header_str(headers, "x-geo-country"))
-        .or_else(|| header_str(headers, "fastly-geo-country"))
-        .or_else(|| header_str(headers, "x-vercel-ip-country"))
-        .unwrap_or("");
+    let country_raw = first_header(
+        headers,
+        &[
+            "x-falcon-country",
+            "cf-ipcountry",
+            "cloudfront-viewer-country",
+            "fastly-geo-country",
+            "x-vercel-ip-country",
+            "x-appengine-country",
+            "x-geo-country",
+            "x-country-code",
+            "geoip-country-code",
+        ],
+    )
+    .unwrap_or("");
     let country = normalize_country(country_raw);
 
-    let region_raw = header_str(headers, "x-falcon-region")
-        .or_else(|| header_str(headers, "cf-region-code"))
-        .or_else(|| header_str(headers, "cf-region"))
-        .or_else(|| header_str(headers, "x-geo-region"))
-        .unwrap_or("");
+    let region_raw = first_header(
+        headers,
+        &[
+            "x-falcon-region",
+            "cf-region-code",
+            "cf-region",
+            "cloudfront-viewer-country-region",
+            "x-vercel-ip-country-region",
+            "x-appengine-region",
+            "x-geo-region",
+            "x-region-code",
+            "geoip-region-code",
+        ],
+    )
+    .unwrap_or("");
     let region = if country == "US" {
         normalize_us_state(region_raw).unwrap_or_default()
+    } else if is_special_network_code(&country) || country == "??" {
+        String::new()
     } else {
         truncate_chars(region_raw.trim(), 16).to_ascii_uppercase()
     };
 
-    let city_raw = header_str(headers, "x-falcon-city")
-        .or_else(|| header_str(headers, "cf-ipcity"))
-        .or_else(|| header_str(headers, "x-geo-city"))
-        .unwrap_or("");
+    let city_raw = first_header(
+        headers,
+        &[
+            "x-falcon-city",
+            "cf-ipcity",
+            "cloudfront-viewer-city",
+            "x-vercel-ip-city",
+            "x-appengine-city",
+            "x-geo-city",
+        ],
+    )
+    .unwrap_or("");
     let city = truncate_chars(city_raw.trim(), 60);
 
     ResolvedGeo {
@@ -341,12 +577,16 @@ fn is_valid_us_state_code(code: &str) -> bool {
 }
 
 pub fn is_bot_or_prefetch(headers: &HeaderMap) -> bool {
-    if let Some(purpose) = header_str(headers, "sec-purpose").or_else(|| header_str(headers, "purpose")) {
+    if let Some(purpose) =
+        header_str(headers, "sec-purpose").or_else(|| header_str(headers, "purpose"))
+    {
         if purpose.to_ascii_lowercase().contains("prefetch") {
             return true;
         }
     }
-    let ua = header_str(headers, "user-agent").unwrap_or("").to_ascii_lowercase();
+    let ua = header_str(headers, "user-agent")
+        .unwrap_or("")
+        .to_ascii_lowercase();
     if ua.is_empty() {
         return false;
     }
@@ -376,21 +616,55 @@ pub fn is_bot_or_prefetch(headers: &HeaderMap) -> bool {
 pub fn is_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            !v4.is_private()
-                && !v4.is_loopback()
-                && !v4.is_link_local()
-                && !v4.is_multicast()
-                && !v4.is_broadcast()
-                && !v4.is_unspecified()
+            if v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+            {
+                return false;
+            }
+            let o = v4.octets();
+            // RFC 6598 CGNAT 100.64.0.0/10
+            if o[0] == 100 && (o[1] & 0b1100_0000) == 64 {
+                return false;
+            }
+            // RFC 5737 TEST-NET-1, TEST-NET-2, TEST-NET-3
+            if (o[0] == 192 && o[1] == 0 && o[2] == 2)
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+            {
+                return false;
+            }
+            true
         }
         IpAddr::V6(v6) => {
-            !v6.is_loopback()
-                && !v6.is_unspecified()
-                && !v6.is_multicast()
-                && !v6.is_unique_local()
-                && !v6.is_unicast_link_local()
+            if v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+            {
+                return false;
+            }
+            let seg = v6.segments();
+            // RFC 3849 documentation prefix 2001:db8::/32
+            if seg[0] == 0x2001 && seg[1] == 0x0db8 {
+                return false;
+            }
+            true
         }
     }
+}
+
+fn first_header<'a>(headers: &'a HeaderMap, names: &[&str]) -> Option<&'a str> {
+    for name in names {
+        if let Some(v) = header_str(headers, name) {
+            return Some(v);
+        }
+    }
+    None
 }
 
 fn header_str<'a>(headers: &'a HeaderMap, key: &str) -> Option<&'a str> {

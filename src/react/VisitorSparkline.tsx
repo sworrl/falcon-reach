@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { getFlagUrl, getUsStateFlagUrl, normalizeAssetBase } from '../core/geo';
+import { getFlagUrl, getSpecialRegionMeta, getUsStateFlagUrl, normalizeAssetBase } from '../core/geo';
 import { drawTrafficSparkline, findPeakBucketIndex } from '../core/sparklineCanvas';
 import type { ShortCountryStat, ShortStateStat, TrafficBucket } from '../core/types';
+import { SpecialRegionIcon } from './SpecialRegionIcon';
 
 export interface VisitorSparklineProps {
   readonly buckets: readonly TrafficBucket[];
@@ -183,10 +184,11 @@ export function VisitorSparkline({
             <div className="frx-places frx-mono">
               {d24Countries.map((c) => {
                 const fl = getFlagUrl(c.c, cleanAsset);
+                const special = getSpecialRegionMeta(c.c);
                 const states = c.c === 'US' ? d24States.slice(0, 3) : [];
                 return (
                   <span key={c.c} className="frx-pl">
-                    {fl && (
+                    {fl ? (
                       <img
                         className="frx-fl"
                         src={fl}
@@ -195,8 +197,10 @@ export function VisitorSparkline({
                           ev.currentTarget.style.visibility = 'hidden';
                         }}
                       />
-                    )}
-                    <b>{c.c}</b> {c.views}
+                    ) : special ? (
+                      <SpecialRegionIcon kind={special.kind} />
+                    ) : null}
+                    <b>{special ? special.label : c.c}</b> {c.views}
                     {states.length > 0 && (
                       <span className="frx-st-inline">
                         {states.map((st) => {

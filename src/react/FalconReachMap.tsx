@@ -1,21 +1,25 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   formatUtcDate,
   getCountryName,
   getFlagUrl,
+  getSpecialRegionMeta,
   getStateName,
   getUsStateFlagUrl,
   normalizeAssetBase,
+  partitionCountryStats,
 } from '../core/geo';
 import { computeLoupeGeometry, type LoupeGeometry } from '../core/loupeGeometry';
 import type {
   FalconReachAccent,
   FalconReachTheme,
+  UnknownDisplayMode,
   VisitorLedgerData,
 } from '../core/types';
 import { AttributionFooter } from './AttributionFooter';
+import { SpecialRegionIcon } from './SpecialRegionIcon';
 import { UsFlagMap } from './UsFlagMap';
 import { useFalconReach } from './useFalconReach';
 import { VisitorSparkline } from './VisitorSparkline';
@@ -35,29 +39,13 @@ export interface FalconReachMapProps {
   readonly showSparkline?: boolean | undefined;
   readonly showCountryPills?: boolean | undefined;
   readonly showStatePills?: boolean | undefined;
+  readonly unknownDisplay?: UnknownDisplayMode | undefined;
   readonly defaultSparklinePinned?: boolean | undefined;
   readonly commercialLicenseKey?: string | undefined;
   readonly theme?: FalconReachTheme | undefined;
   readonly accent?: FalconReachAccent | undefined;
   readonly worldSvgRaw?: string | undefined;
   readonly className?: string | undefined;
-}
-
-function GlobeFallbackIcon() {
-  return (
-    <svg
-      className="frx-globe"
-      viewBox="0 0 16 16"
-      width={12}
-      height={12}
-      fill="none"
-      aria-hidden="true"
-    >
-      <circle cx="8" cy="8" r="6.2" stroke="currentColor" strokeWidth="1.2" />
-      <ellipse cx="8" cy="8" rx="2.9" ry="6.2" stroke="currentColor" strokeWidth="1" />
-      <path d="M2 8h12M3 4.8h10M3 11.2h10" stroke="currentColor" strokeWidth="1" />
-    </svg>
-  );
 }
 
 export function FalconReachMap({
@@ -74,6 +62,7 @@ export function FalconReachMap({
   showSparkline = true,
   showCountryPills = true,
   showStatePills = true,
+  unknownDisplay = 'trailing',
   defaultSparklinePinned = false,
   commercialLicenseKey,
   theme = 'obsidian',
@@ -130,12 +119,18 @@ export function FalconReachMap({
     };
   }, [recomputeLens, data, showUsMap, showWorld, showLoupe]);
 
+  const partitioned = useMemo(
+    () => partitionCountryStats(data?.countries ?? [], unknownDisplay),
+    [data?.countries, unknownDisplay],
+  );
+
   if (!data || data.views <= 0) {
     return null;
   }
 
   const sinceStr = formatUtcDate(data.since);
   const hasUs = showUsMap && data.us_states.length > 0;
+  const unlocatedViews = partitioned.unknown?.views ?? data.unknown_views ?? 0;
 
   return (
     <section
@@ -151,6 +146,12 @@ export function FalconReachMap({
             <b>{data.uniques.toLocaleString()}</b> visitors · today{' '}
             <b>{data.today_views.toLocaleString()}</b>/
             <b>{data.today_uniques.toLocaleString()}</b>
+            {unknownDisplay === 'footnote' && unlocatedViews > 0 && (
+              <span className="frx-unlocated-note">
+                {' '}
+                · {unlocatedViews.toLocaleString()} unlocated
+              </span>
+            )}
             {sinceStr && <span className="frx-since"> · counting since {sinceStr}</span>}
           </span>
           {showSparkline && (
@@ -167,15 +168,25 @@ export function FalconReachMap({
           )}
         </div>
 
-        {showCountryPills && data.countries.length > 0 && (
+        {showCountryPills && partitioned.chips.length > 0 && (
           <div className="frx-row">
-            {data.countries.map((c) => {
+            {partitioned.chips.map((c) => {
               const fl = getFlagUrl(c.c, cleanAsset);
+              const special = getSpecialRegionMeta(c.c);
               const isActive = hoveredCountry?.toUpperCase() === c.c.toUpperCase();
+              const chipClass = [
+                'frx-chip',
+                'frx-tnum',
+                special ? `frx-chip-${special.kind}` : '',
+                isActive ? 'is-active' : '',
+              ]
+                .filter(Boolean)
+                .join(' ');
+              const label = special ? special.label : c.c;
               return (
                 <span
                   key={c.c}
-                  className={`frx-chip frx-tnum${isActive ? ' is-active' : ''}`}
+                  className={chipClass}
                   title={`${getCountryName(c.c)} · ${c.views.toLocaleString()} views · ${c.uniques.toLocaleString()} unique`}
                   onMouseEnter={() => setHoveredCountry(c.c)}
                   onMouseLeave={() => setHoveredCountry(null)}
@@ -191,9 +202,9 @@ export function FalconReachMap({
                       }}
                     />
                   ) : (
-                    <GlobeFallbackIcon />
+                    <SpecialRegionIcon kind={special?.kind ?? 'other'} />
                   )}
-                  {c.c} <b>{c.views.toLocaleString()}</b>
+                  {label} <b>{c.views.toLocaleString()}</b>
                   <i>{c.uniques.toLocaleString()}</i>
                 </span>
               );

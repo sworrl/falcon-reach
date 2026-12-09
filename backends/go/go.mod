@@ -2,7 +2,10 @@ module github.com/sworrl/falcon-reach/backends/go
 
 go 1.24
 
-require modernc.org/sqlite v1.37.0
+require (
+	github.com/oschwald/maxminddb-golang v1.13.1
+	modernc.org/sqlite v1.37.0
+)
 
 require (
 	github.com/dustin/go-humanize v1.0.1 // indirect

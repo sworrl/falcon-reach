@@ -1,10 +1,14 @@
+# Enable Cloudflare Managed Transform "Add visitor location headers" in the CF
+# dashboard so CF-Region-Code and CF-IPCity arrive alongside CF-IPCountry.
 example.com {
 	root * /var/www/example.com
 
 	@falcon_reach {
 		path /api/visit /api/visitors /api/live /api/pixel.gif
 	}
-	reverse_proxy @falcon_reach 127.0.0.1:8096
+	reverse_proxy @falcon_reach 127.0.0.1:8096 {
+		header_up X-Real-IP {remote_host}
+	}
 
 	file_server
 }

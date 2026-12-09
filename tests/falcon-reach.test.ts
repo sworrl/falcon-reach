@@ -12,8 +12,13 @@ import {
   getBrandIconSvg,
   getCountryName,
   getFlagUrl,
+  getSpecialRegionIconSvg,
+  getSpecialRegionMeta,
   getStateName,
+  normalizeFalconReachManifest,
   normalizeUsStateCode,
+  partitionCountryStats,
+  registerFalconReachAttribution,
   resolveWorldSvgId,
   solveEllipseCircleTangent,
   STATE_PATHS,
@@ -36,16 +41,24 @@ test('US state normalization handles codes, prefixed codes, and full names', () 
   assert.equal(STATE_PATHS.length, 51);
 });
 
-test('Country names, flags, and world SVG ID resolution work cleanly', () => {
-  assert.equal(getCountryName('??'), 'Unknown Region');
-  assert.equal(getCountryName('T1'), 'Tor Network');
+test('Country names, flags, special regions, and world SVG ID resolution work cleanly', () => {
+  assert.equal(getCountryName('??'), 'Unlocated / No GeoIP');
+  assert.equal(getCountryName('T1'), 'Tor Network (T1)');
+  assert.equal(getCountryName('A1'), 'Anonymous Proxy (A1)');
   assert.equal(getCountryName('US'), 'United States');
+
+  assert.equal(getSpecialRegionMeta('T1')?.label, 'TOR');
+  assert.equal(getSpecialRegionMeta('??')?.label, 'Unlocated');
+  assert.equal(getSpecialRegionMeta('US'), null);
+  assert.ok(getSpecialRegionIconSvg('tor').includes('frx-ico-tor'));
+  assert.ok(getSpecialRegionIconSvg('unknown').includes('frx-ico-unknown'));
 
   assert.equal(getFlagUrl('US', '/assets'), '/assets/flags/us.png');
   assert.equal(getFlagUrl('us-va', '/assets'), '/assets/flags/us-va.png');
   assert.equal(getFlagUrl('us-dc', '/assets'), null);
   assert.equal(getFlagUrl('??', '/assets'), null);
   assert.equal(getFlagUrl('T1', '/assets'), null);
+  assert.equal(getFlagUrl('A1', '/assets'), null);
 
   const worldSvg = readFileSync(resolve(ROOT, 'assets', 'maps', 'world.svg'), 'utf8');
   const ids = new Set(
@@ -56,6 +69,36 @@ test('Country names, flags, and world SVG ID resolution work cleanly', () => {
   assert.equal(resolveWorldSvgId('DE', ids), 'germany');
   assert.equal(resolveWorldSvgId('KR', ids), 'south korea');
   assert.equal(resolveWorldSvgId('??', ids), null);
+  assert.equal(resolveWorldSvgId('T1', ids), null);
+});
+
+test('partitionCountryStats puts real countries first, network chips next, and obeys unknownDisplay', () => {
+  const input = [
+    { c: '??', views: 4975, uniques: 4471 },
+    { c: 'T1', views: 2, uniques: 2 },
+    { c: 'US', views: 2555, uniques: 1705 },
+    { c: 'DE', views: 203, uniques: 172 },
+  ];
+
+  const trailing = partitionCountryStats(input, 'trailing');
+  assert.deepEqual(
+    trailing.chips.map((x) => x.c),
+    ['US', 'DE', 'T1', '??'],
+  );
+  assert.equal(trailing.unknown?.views, 4975);
+
+  const footnote = partitionCountryStats(input, 'footnote');
+  assert.deepEqual(
+    footnote.chips.map((x) => x.c),
+    ['US', 'DE', 'T1'],
+  );
+  assert.equal(footnote.unknown?.views, 4975);
+
+  const hidden = partitionCountryStats(input, 'hide');
+  assert.deepEqual(
+    hidden.chips.map((x) => x.c),
+    ['US', 'DE', 'T1'],
+  );
 });
 
 test('US choropleth sqrt scaling and opacity clamps behave as expected', () => {
@@ -83,7 +126,6 @@ test('Loupe geometry computes tangent segments between US ellipse and world circ
 
   const up = solveEllipseCircleTangent(geom.ellipse, geom.circle, true);
   assert.ok(up !== null);
-  // Distance from tangent line to circle center must equal circle radius within 1e-2 px
   const [x1, y1, x2, y2] = up;
   const dist =
     Math.abs((x2 - x1) * (geom.circle.cy - y1) - (y2 - y1) * (geom.circle.cx - x1)) /
@@ -110,4 +152,27 @@ test('Demo visitor dataset provides 144 buckets and sorted regional stats', () =
   assert.ok(demo.views > 0 && demo.uniques > 0);
   assert.ok(demo.countries.length > 10);
   assert.ok(demo.us_states.length > 10);
+  assert.equal(demo.unknown_views, 18);
+});
+
+test('Runtime manifest normalizer and safe attribution registration handle non-browser envs', () => {
+  assert.equal(normalizeFalconReachManifest(null), null);
+  assert.equal(
+    normalizeFalconReachManifest({ active: false, commitSha: 'abc1234', assets: { js: 'a.js' } }),
+    null,
+  );
+
+  const normalized = normalizeFalconReachManifest({
+    version: '1.1.0',
+    commitSha: 'deadbeef1234',
+    jsUrl: '/falcon-reach-runtime/falcon-reach-runtime.deadbeef.js',
+    cssUrl: '/falcon-reach-runtime/falcon-reach-runtime.deadbeef.css',
+  });
+  assert.ok(normalized !== null);
+  assert.equal(normalized.shortSha, 'deadbeef');
+  assert.equal(normalized.assets.js, '/falcon-reach-runtime/falcon-reach-runtime.deadbeef.js');
+
+  const handle = registerFalconReachAttribution();
+  handle.updateTheme(false);
+  handle.unregister();
 });
