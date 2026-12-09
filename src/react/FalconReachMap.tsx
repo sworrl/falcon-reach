@@ -124,8 +124,14 @@ export function FalconReachMap({
     [data?.countries, unknownDisplay],
   );
 
+  const attribTheme = theme === 'light' ? 'light' : 'dark';
   if (!data || data.views <= 0) {
-    return null;
+    return (
+      <AttributionFooter
+        commercialLicenseKey={commercialLicenseKey}
+        theme={attribTheme}
+      />
+    );
   }
 
   const sinceStr = formatUtcDate(data.since);
@@ -309,7 +315,7 @@ export function FalconReachMap({
 
       <AttributionFooter
         commercialLicenseKey={commercialLicenseKey}
-        theme={theme === 'light' ? 'light' : 'dark'}
+        theme={attribTheme}
       />
     </section>
   );

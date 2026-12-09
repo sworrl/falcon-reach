@@ -6,6 +6,7 @@ import { resolve } from 'node:path';
 import test from 'node:test';
 
 import {
+  buildUnifiedAttributionMarkup,
   computeCommercialLicenseSignature,
   computeLoupeGeometry,
   createDemoVisitorData,
@@ -183,6 +184,41 @@ test('Runtime manifest normalizer and safe attribution registration handle non-b
   const handle = registerFalconReachAttribution();
   handle.updateTheme(false);
   handle.unregister();
+
+  const wfxEntry = {
+    id: 'weather-fx',
+    order: 10,
+    name: 'Weather-FX',
+    brandUrl: 'https://falcontechnix.com/#weather-fx',
+    repoUrl: 'https://github.com/sworrl/weather-fx',
+    licenseLabel: 'AGPL-3.0',
+    accentDark: '#38bdf8',
+    accentLight: '#0369a1',
+    borderDark: 'rgba(56, 189, 248, 0.24)',
+    borderLight: 'rgba(2, 132, 199, 0.22)',
+    legacyHostAttr: 'data-wfx-attribution-host',
+    getIconSvg: (t: 'dark' | 'light') => `<svg data-wfx="${t}"></svg>`,
+  };
+  const frxEntry = {
+    id: 'falcon-reach',
+    order: 20,
+    name: 'FalconReach',
+    brandUrl: 'https://falcontechnix.com/#falcon-reach',
+    repoUrl: 'https://github.com/sworrl/falcon-reach',
+    licenseLabel: 'AGPL-3.0',
+    accentDark: '#ffb454',
+    accentLight: '#b45309',
+    borderDark: 'rgba(216, 150, 67, 0.28)',
+    borderLight: 'rgba(217, 119, 6, 0.24)',
+    legacyHostAttr: 'data-frx-attribution-host',
+    getIconSvg: (t: 'dark' | 'light') => getBrandIconSvg('sm', { theme: t }),
+  };
+
+  const mingledHtml = buildUnifiedAttributionMarkup([frxEntry, wfxEntry], true);
+  assert.ok(mingledHtml.includes('class="bar bar--mingled"'));
+  assert.ok(mingledHtml.indexOf('Weather-FX') < mingledHtml.indexOf('FalconReach'));
+  assert.equal((mingledHtml.match(/by Falcon Technix/g) ?? []).length, 1);
+  assert.equal((mingledHtml.match(/class="lic"/g) ?? []).length, 1);
 });
 
 test('Auto-update policy engine evaluates modes, maintenance windows, and triggers', () => {

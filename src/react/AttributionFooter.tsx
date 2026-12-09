@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { detectAttributionDarkMode } from '../core/attributionRegistry';
-import { registerFalconReachAttribution } from '../core/brandMark';
+import { type AttributionHandle, registerFalconReachAttribution } from '../core/brandMark';
 
 export interface AttributionFooterProps {
   readonly commercialLicenseKey?: string | undefined;
@@ -39,17 +39,28 @@ export function AttributionFooter({
   }, [theme]);
 
   const isDark = theme === 'auto' ? autoDark : theme !== 'light';
+  const isDarkRef = useRef(isDark);
+  const handleRef = useRef<AttributionHandle | null>(null);
 
   useEffect(() => {
     const handle = registerFalconReachAttribution({
       commercialLicenseKey,
-      isDark,
+      isDark: isDarkRef.current,
     });
+    handleRef.current = handle;
 
     return () => {
       handle.unregister();
+      if (handleRef.current === handle) {
+        handleRef.current = null;
+      }
     };
-  }, [commercialLicenseKey, isDark]);
+  }, [commercialLicenseKey]);
+
+  useEffect(() => {
+    isDarkRef.current = isDark;
+    handleRef.current?.updateTheme(isDark);
+  }, [isDark]);
 
   return null;
 }

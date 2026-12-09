@@ -289,6 +289,24 @@ function getOrCreateRegistry(): FtAttributionRegistry {
     }
   };
 
+  const cleanupDuplicateOrLegacyHosts = (activeHost: HTMLElement | null) => {
+    const legacyNodes = document.querySelectorAll(
+      `[data-wfx-attribution-host="1"]:not([${HOST_ATTR}="1"]), [data-frx-attribution-host="1"]:not([${HOST_ATTR}="1"])`,
+    );
+    legacyNodes.forEach((node) => {
+      if (node !== activeHost && node.parentNode) {
+        node.parentNode.removeChild(node);
+      }
+    });
+
+    const hostNodes = document.querySelectorAll(`[${HOST_ATTR}="1"]`);
+    hostNodes.forEach((node) => {
+      if (node !== activeHost && node.parentNode) {
+        node.parentNode.removeChild(node);
+      }
+    });
+  };
+
   const render = () => {
     if (typeof document === 'undefined') return;
     if (entries.size === 0) {
@@ -300,6 +318,7 @@ function getOrCreateRegistry(): FtAttributionRegistry {
         window.clearInterval(reg.timer);
         reg.timer = null;
       }
+      cleanupDuplicateOrLegacyHosts(null);
       if (reg.host?.parentNode) {
         reg.host.parentNode.removeChild(reg.host);
       }
@@ -333,6 +352,8 @@ function getOrCreateRegistry(): FtAttributionRegistry {
       }
     }
 
+    cleanupDuplicateOrLegacyHosts(reg.host);
+
     const activeEntries: FtAttributionEntry[] = [];
     let resolvedDark = false;
     for (const rec of entries.values()) {
@@ -344,6 +365,7 @@ function getOrCreateRegistry(): FtAttributionRegistry {
 
   const ensureIntegrity = () => {
     if (typeof document === 'undefined' || entries.size === 0) return;
+    cleanupDuplicateOrLegacyHosts(reg.host);
     if (!reg.host || !document.contains(reg.host)) {
       reg.host = null;
       reg.shadow = null;
@@ -382,7 +404,7 @@ function getOrCreateRegistry(): FtAttributionRegistry {
   };
 
   const reg: FtAttributionRegistry = {
-    version: 1,
+    version: 2,
     entries,
     host: null,
     shadow: null,
