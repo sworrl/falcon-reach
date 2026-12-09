@@ -1,0 +1,12 @@
+node_modules
+dist
+demo-dist
+*.tsbuildinfo
+.DS_Store
+backends/rust/target
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+.salt
+*.exe

@@ -1,0 +1,14 @@
+FROM rust:1-bookworm AS builder
+WORKDIR /app
+COPY backends/rust/ ./backends/rust/
+WORKDIR /app/backends/rust
+RUN cargo build --release
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tzdata && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /app/backends/rust/target/release/falcon-reach-server /usr/local/bin/falcon-reach-server
+ENV FALCON_REACH_LISTEN_ADDR=0.0.0.0:8096
+ENV FALCON_REACH_DB_PATH=/data/falcon-reach.sqlite
+VOLUME ["/data"]
+EXPOSE 8096
+ENTRYPOINT ["/usr/local/bin/falcon-reach-server"]

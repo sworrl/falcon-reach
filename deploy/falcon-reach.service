@@ -1,0 +1,22 @@
+[Unit]
+Description=FalconReach Visitor Ledger
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=falcon-reach
+EnvironmentFile=/etc/falcon-reach.env
+# Primary Rust binary (swap to /usr/local/bin/falcon-reach-server-go for Go backup)
+ExecStart=/usr/local/bin/falcon-reach-server
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/falcon-reach
+
+[Install]
+WantedBy=multi-user.target
