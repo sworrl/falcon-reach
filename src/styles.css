@@ -143,16 +143,19 @@
   color: var(--frx-muted);
 }
 
+.frx-root .frx-tot,
 .frx-tot {
   font-size: 12px;
   color: var(--frx-ink2);
 }
 
+.frx-root .frx-tot b,
 .frx-tot b {
   color: var(--frx-ink);
   font-weight: 700;
 }
 
+.frx-root .frx-since,
 .frx-since {
   color: var(--frx-muted);
   font-size: 11px;
@@ -165,6 +168,7 @@
   flex-wrap: wrap;
 }
 
+.frx-root .frx-lab,
 .frx-lab {
   display: inline-flex;
   align-items: center;
@@ -176,6 +180,7 @@
   padding-right: 4px;
 }
 
+.frx-root span.frx-chip,
 .frx-chip {
   display: inline-flex;
   align-items: center;
@@ -264,22 +269,28 @@
   color: #0284c7;
 }
 
+.frx-root .frx-unlocated-note,
 .frx-unlocated-note {
   color: var(--frx-muted);
   font-size: 11px;
 }
 
+.frx-root img.frx-fl,
 .frx-fl {
   height: 12px;
   width: auto;
+  border: none;
   border-radius: 2px;
+  object-fit: initial;
   display: inline-block;
   vertical-align: -1px;
   box-shadow: 0 0 0 1px rgba(238, 244, 247, 0.12);
 }
 
+.frx-root img.frx-fl.frx-fl-sm,
 .frx-fl-sm {
   height: 9px;
+  width: auto;
 }
 
 .frx-globe {
@@ -696,4 +707,66 @@
   color: #92400e;
   border-color: rgba(217, 119, 6, 0.32);
   background: rgba(217, 119, 6, 0.12);
+}
+
+/* Compact viewport-fit mode (drawers, embeds, modals) */
+.frx-root[data-frx-compact="true"] .frx-viz {
+  max-width: 1140px;
+  padding: 8px 10px 6px;
+  gap: 6px;
+}
+
+.frx-root[data-frx-compact="true"] .frx-row {
+  gap: 4px;
+}
+
+.frx-root[data-frx-compact="true"] span.frx-chip {
+  padding: 2px 7px;
+  font-size: 10.5px;
+  gap: 4px;
+}
+
+.frx-root[data-frx-compact="true"] img.frx-fl {
+  height: 11px;
+}
+
+.frx-root[data-frx-compact="true"] .frx-maps-layout {
+  margin: 4px 0;
+  flex-wrap: nowrap;
+}
+
+.frx-root[data-frx-compact="true"] .frx-us-col {
+  flex: 0 1 460px;
+  min-width: 0;
+  padding: 14px 26px;
+}
+
+.frx-root[data-frx-compact="true"] .frx-world-col {
+  flex: 0 1 350px;
+  min-width: 0;
+}
+
+.frx-root[data-frx-compact="true"] .frx-spacer {
+  width: 32px;
+}
+
+.frx-root[data-frx-compact="true"] .frx-ro {
+  margin-top: 2px;
+  min-height: 14px;
+  font-size: 10px;
+}
+
+.frx-root[data-frx-compact="true"] .frx-attrib-wrap {
+  margin-top: 4px;
+  padding: 4px 10px;
+  font-size: 10px;
+}
+
+@media (max-width: 680px) {
+  .frx-root[data-frx-compact="true"] .frx-maps-layout {
+    flex-wrap: wrap;
+  }
+  .frx-root[data-frx-compact="true"] .frx-spacer {
+    display: none;
+  }
 }

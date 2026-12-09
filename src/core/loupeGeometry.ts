@@ -142,3 +142,32 @@ export function computeLoupeGeometry(
     beamPolygon,
   };
 }
+
+/**
+ * Normalizes `getBoundingClientRect()` coordinates against `offsetWidth`/`offsetHeight`
+ * so the loupe SVG stays aligned even when an ancestor applies CSS `transform: scale(...)`.
+ */
+export function computeScaledLoupeGeometry(
+  containerEl: HTMLElement,
+  usEl: HTMLElement,
+  worldSvgEl: Element | null,
+): LoupeGeometry {
+  const mr = containerEl.getBoundingClientRect();
+  const ur = usEl.getBoundingClientRect();
+  const wr = worldSvgEl ? worldSvgEl.getBoundingClientRect() : null;
+  const ow = containerEl.offsetWidth;
+  const oh = containerEl.offsetHeight;
+  const sx = ow > 0 && mr.width > 0 ? mr.width / ow : 1;
+  const sy = oh > 0 && mr.height > 0 ? mr.height / oh : 1;
+  if (Math.abs(sx - 1) < 0.002 && Math.abs(sy - 1) < 0.002) {
+    return computeLoupeGeometry(mr, ur, wr);
+  }
+  const norm = (r: RectBox): RectBox => ({
+    left: r.left / sx,
+    top: r.top / sy,
+    right: r.right / sx,
+    width: r.width / sx,
+    height: r.height / sy,
+  });
+  return computeLoupeGeometry(norm(mr), norm(ur), wr ? norm(wr) : null);
+}

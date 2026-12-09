@@ -18,7 +18,7 @@ import {
   usTrafficRatio,
   usVeilOpacity,
 } from './geo';
-import { computeLoupeGeometry } from './loupeGeometry';
+import { computeScaledLoupeGeometry } from './loupeGeometry';
 import { createDemoVisitorData } from './sampleData';
 import { drawTrafficSparkline, findPeakBucketIndex } from './sparklineCanvas';
 import type { FalconReachOptions, VisitorLedgerData } from './types';
@@ -173,6 +173,9 @@ export function mountFalconReach(
   root.className = 'frx-root';
   root.setAttribute('data-frx-theme', options.theme ?? 'obsidian');
   root.setAttribute('data-frx-accent', options.accent ?? 'amber');
+  if (options.compact) {
+    root.setAttribute('data-frx-compact', 'true');
+  }
   container.replaceChildren(root);
 
   const timeFmt = new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit' });
@@ -185,10 +188,7 @@ export function mountFalconReach(
     const lensSvg = root.querySelector('.frx-lensov') as SVGSVGElement | null;
     if (!mapsEl || !usEl || !lensSvg || options.showLoupe === false) return;
 
-    const mr = mapsEl.getBoundingClientRect();
-    const ur = usEl.getBoundingClientRect();
-    const wr = worldSvg ? worldSvg.getBoundingClientRect() : null;
-    const geom = computeLoupeGeometry(mr, ur, wr);
+    const geom = computeScaledLoupeGeometry(mapsEl, usEl, worldSvg);
 
     lensSvg.setAttribute('viewBox', `0 0 ${geom.width} ${geom.height}`);
     lensSvg.setAttribute('width', String(geom.width));

@@ -11,7 +11,10 @@ import {
   normalizeAssetBase,
   partitionCountryStats,
 } from '../core/geo';
-import { computeLoupeGeometry, type LoupeGeometry } from '../core/loupeGeometry';
+import {
+  computeScaledLoupeGeometry,
+  type LoupeGeometry,
+} from '../core/loupeGeometry';
 import type {
   FalconReachAccent,
   FalconReachTheme,
@@ -44,6 +47,7 @@ export interface FalconReachMapProps {
   readonly commercialLicenseKey?: string | undefined;
   readonly theme?: FalconReachTheme | undefined;
   readonly accent?: FalconReachAccent | undefined;
+  readonly compact?: boolean | undefined;
   readonly worldSvgRaw?: string | undefined;
   readonly className?: string | undefined;
 }
@@ -67,6 +71,7 @@ export function FalconReachMap({
   commercialLicenseKey,
   theme = 'obsidian',
   accent = 'amber',
+  compact = false,
   worldSvgRaw,
   className = '',
 }: FalconReachMapProps) {
@@ -96,11 +101,8 @@ export function FalconReachMap({
       setLens(null);
       return;
     }
-    const mr = mapsEl.getBoundingClientRect();
-    const ur = usEl.getBoundingClientRect();
     const worldSvg = worldRef.current?.querySelector('svg') ?? null;
-    const wr = worldSvg ? worldSvg.getBoundingClientRect() : null;
-    setLens(computeLoupeGeometry(mr, ur, wr));
+    setLens(computeScaledLoupeGeometry(mapsEl, usEl, worldSvg));
   }, [showLoupe]);
 
   useEffect(() => {
@@ -143,6 +145,7 @@ export function FalconReachMap({
       className={`frx-root${className ? ` ${className}` : ''}`}
       data-frx-theme={theme}
       data-frx-accent={accent}
+      data-frx-compact={compact ? 'true' : undefined}
     >
       <div className="frx-viz">
         <div className="frx-head">

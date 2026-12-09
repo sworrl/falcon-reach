@@ -74,5 +74,6 @@ export interface FalconReachOptions {
   readonly commercialLicenseKey?: string | undefined;
   readonly theme?: FalconReachTheme | undefined;
   readonly accent?: FalconReachAccent | undefined;
+  readonly compact?: boolean | undefined;
   readonly initialData?: VisitorLedgerData | null | undefined;
 }
