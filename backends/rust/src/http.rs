@@ -217,9 +217,19 @@ async fn record_visit_internal(
         }
     };
 
-    if geo.country == "??" && state.config.geoip_fallback == GeoIpFallback::IpApi {
+    if (geo.country == "??" || (geo.country == "US" && geo.region.is_empty()))
+        && state.config.geoip_fallback == GeoIpFallback::IpApi
+    {
         if let Some(looked) = state.geo.lookup_ip_api(&ip).await {
-            geo = looked;
+            if geo.country == "??" && !looked.country.is_empty() {
+                geo.country = looked.country;
+            }
+            if geo.region.is_empty() && !looked.region.is_empty() {
+                geo.region = looked.region;
+            }
+            if geo.city.is_empty() && !looked.city.is_empty() {
+                geo.city = looked.city;
+            }
         }
     }
 

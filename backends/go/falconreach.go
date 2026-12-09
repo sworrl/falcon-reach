@@ -464,9 +464,17 @@ func (s *Server) recordVisitFromRequest(r *http.Request, site string) (int, map[
 	if s.cfg.TrustEdgeHeaders {
 		country, region, city = extractEdgeGeo(r)
 	}
-	if country == "??" && s.cfg.GeoIPFallback == "ip-api" {
+	if s.cfg.GeoIPFallback == "ip-api" && (country == "??" || (country == "US" && region == "")) {
 		if c, reg, ct, ok := s.lookupIPAPI(r.Context(), ip); ok {
-			country, region, city = c, reg, ct
+			if country == "??" && c != "" {
+				country = c
+			}
+			if region == "" && reg != "" {
+				region = reg
+			}
+			if city == "" && ct != "" {
+				city = ct
+			}
 		}
 	}
 
