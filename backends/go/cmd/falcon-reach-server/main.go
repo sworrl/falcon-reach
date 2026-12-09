@@ -29,6 +29,12 @@ func main() {
 	}
 	defer srv.Close()
 
+	pollerCtx, pollerCancel := context.WithCancel(context.Background())
+	defer pollerCancel()
+	if srv.Updater() != nil {
+		go srv.Updater().StartPoller(pollerCtx)
+	}
+
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           srv.Handler(),

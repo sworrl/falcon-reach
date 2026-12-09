@@ -51,6 +51,14 @@ type Config struct {
 	AdminToken       string
 	StaticDir        string
 	IgnoreBots       bool
+	RuntimeDir       string
+	Repo             string
+	GitHubAPIBase    string
+	GitHubToken      string
+	WebhookSecret    string
+	NotifyWebhookURL string
+	PolicyFilePath   string
+	ManifestURL      string
 }
 
 func DefaultConfig() Config {
@@ -154,6 +162,32 @@ func ConfigFromEnv() (Config, error) {
 	if v := strings.TrimSpace(os.Getenv("FALCON_REACH_IGNORE_BOTS")); v != "" {
 		cfg.IgnoreBots = parseBool(v, true)
 	}
+	if v := strings.TrimSpace(os.Getenv("FALCON_REACH_RUNTIME_DIR")); v != "" {
+		cfg.RuntimeDir = v
+	} else if v := strings.TrimSpace(os.Getenv("FALCON_REACH_DATA_DIR")); v != "" {
+		cfg.RuntimeDir = v
+	}
+	if v := strings.TrimSpace(os.Getenv("FALCON_REACH_REPO")); v != "" {
+		cfg.Repo = v
+	}
+	if v := strings.TrimSpace(os.Getenv("FALCON_REACH_GITHUB_API_URL")); v != "" {
+		cfg.GitHubAPIBase = v
+	}
+	if v := strings.TrimSpace(os.Getenv("FALCON_REACH_GITHUB_TOKEN")); v != "" {
+		cfg.GitHubToken = v
+	}
+	if v := strings.TrimSpace(os.Getenv("FALCON_REACH_WEBHOOK_SECRET")); v != "" {
+		cfg.WebhookSecret = v
+	}
+	if v := strings.TrimSpace(os.Getenv("FALCON_REACH_NOTIFY_WEBHOOK")); v != "" {
+		cfg.NotifyWebhookURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("FALCON_REACH_POLICY_FILE")); v != "" {
+		cfg.PolicyFilePath = v
+	}
+	if v := strings.TrimSpace(os.Getenv("FALCON_REACH_MANIFEST_URL")); v != "" {
+		cfg.ManifestURL = v
+	}
 	cfg.HashSalt = strings.TrimSpace(os.Getenv("FALCON_REACH_HASH_SALT"))
 	return cfg, nil
 }
@@ -256,6 +290,7 @@ type Server struct {
 	salt           string
 	trustedProxies map[string]bool
 	httpClient     *http.Client
+	updater        *RuntimeUpdater
 
 	rateMu  sync.Mutex
 	buckets map[string]*rateBucket
@@ -377,6 +412,28 @@ CREATE INDEX IF NOT EXISTS iv_ts ON visits(ts);`
 		}
 	}
 
+	runtimeDir := strings.TrimSpace(cfg.RuntimeDir)
+	if runtimeDir == "" {
+		runtimeDir = filepath.Join(filepath.Dir(cfg.DBPath), "runtime")
+	}
+	updater, err := NewRuntimeUpdater(UpdaterConfig{
+		DataDir:          runtimeDir,
+		Repo:             cfg.Repo,
+		GitHubAPIBase:    cfg.GitHubAPIBase,
+		GitHubToken:      cfg.GitHubToken,
+		WebhookSecret:    cfg.WebhookSecret,
+		NotifyWebhookURL: cfg.NotifyWebhookURL,
+		PolicyFilePath:   cfg.PolicyFilePath,
+		ManifestURL:      cfg.ManifestURL,
+	})
+	if err != nil {
+		_ = db.Close()
+		if mmdbReader != nil {
+			_ = mmdbReader.Close()
+		}
+		return nil, fmt.Errorf("init runtime updater: %w", err)
+	}
+
 	return &Server{
 		cfg:            cfg,
 		loc:            loc,
@@ -385,6 +442,7 @@ CREATE INDEX IF NOT EXISTS iv_ts ON visits(ts);`
 		salt:           salt,
 		trustedProxies: trusted,
 		httpClient:     &http.Client{Timeout: 2 * time.Second},
+		updater:        updater,
 		buckets:        make(map[string]*rateBucket),
 		dedups:         make(map[string]time.Time),
 		presence:       make(map[string]time.Time),
@@ -393,6 +451,10 @@ CREATE INDEX IF NOT EXISTS iv_ts ON visits(ts);`
 		ipapiLast:      time.Now(),
 		cache:          make(map[string]ledgerCacheItem),
 	}, nil
+}
+
+func (s *Server) Updater() *RuntimeUpdater {
+	return s.updater
 }
 
 func (s *Server) Close() error {
@@ -417,6 +479,9 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/export", s.handleExport)
 	mux.HandleFunc("/api/import", s.handleImport)
 	mux.HandleFunc("/metrics", s.handleMetrics)
+	if s.updater != nil {
+		s.updater.RegisterRoutes(mux, s.cfg.AdminToken)
+	}
 	if s.cfg.StaticDir != "" {
 		fs := http.StripPrefix("/assets/", http.FileServer(http.Dir(s.cfg.StaticDir)))
 		mux.Handle("/assets/", fs)
@@ -449,7 +514,7 @@ func (s *Server) withCORS(next http.Handler) http.Handler {
 		}
 		if allowOrigin != "" {
 			w.Header().Set("Access-Control-Allow-Origin", allowOrigin)
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
 		}
 		if r.Method == http.MethodOptions {

@@ -116,6 +116,15 @@ Both backends read and write the exact same SQLite database schema and derive id
 | `/api/export` | `GET` | Exports visit rows as JSON (requires `Authorization: Bearer <FALCON_REACH_ADMIN_TOKEN>`) |
 | `/api/import` | `POST` | Bulk imports visit rows inside a transaction (requires bearer token) |
 | `/metrics` | `GET` | Prometheus text counters for recorded, bot-skipped, deduped, and rate-limited visits |
+| `/falcon-reach-runtime/manifest.json` | `GET` | Active runtime bundle manifest (`Cache-Control: no-store`, SHA-256 digests, `unknownDisplay`) |
+| `/falcon-reach-runtime/:sha/:file` | `GET` | Immutable cached `falcon-reach-runtime.js` / `falcon-reach-runtime.css` assets |
+| `/falcon-reach-runtime/report-failure` | `POST` | Client load failure beacon triggering quarantine and auto-rollback after threshold |
+| `/webhooks/falcon-reach` | `POST` | GitHub webhook receiver verified via `X-Hub-Signature-256` HMAC |
+| `/api/falcon-reach/status` | `GET` | Runtime updater state, policy, active SHA, and quarantined commits (bearer token) |
+| `/api/falcon-reach/policy` | `PUT` / `POST` | Update live runtime auto-update policy JSON (bearer token) |
+| `/api/falcon-reach/check` | `POST` | Trigger a manual update check against policy (bearer token) |
+| `/api/falcon-reach/apply` | `POST` | Download, verify, and activate an update (`{"ref":"...","force":true}`, bearer token) |
+| `/api/falcon-reach/rollback` | `POST` | Roll back active runtime assets to the previous verified SHA (bearer token) |
 
 ## Environment Variables
 
@@ -135,9 +144,16 @@ Both backends read and write the exact same SQLite database schema and derive id
 | `FALCON_REACH_DEDUP_SECS` | `0` | Optional `(site, uid)` deduplication window in seconds |
 | `FALCON_REACH_CACHE_TTL_SECS` | `5` | In-memory aggregate cache TTL for `/api/visitors` |
 | `FALCON_REACH_CORS_ORIGINS` | `*` | Comma-separated allowed origins |
-| `FALCON_REACH_ADMIN_TOKEN` | unset | Bearer token gating `/api/export` and `/api/import` |
+| `FALCON_REACH_ADMIN_TOKEN` | unset | Bearer token gating `/api/export`, `/api/import`, and `/api/falcon-reach/*` |
 | `FALCON_REACH_STATIC_DIR` | unset | Optional directory mounted at `/assets/` |
 | `FALCON_REACH_IGNORE_BOTS` | `true` | Skip common crawlers and prefetch requests |
+| `FALCON_REACH_RUNTIME_DIR` | `<db_dir>/runtime` | Directory holding downloaded runtime bundles, `state.json`, and rollback copies |
+| `FALCON_REACH_REPO` | `sworrl/falcon-reach` | Source GitHub `owner/repo` for runtime updates |
+| `FALCON_REACH_POLICY_FILE` | unset | Optional JSON policy file reloaded at startup when newer |
+| `FALCON_REACH_WEBHOOK_SECRET` | unset | GitHub webhook HMAC-SHA256 secret for `/webhooks/falcon-reach` |
+| `FALCON_REACH_MANIFEST_URL` | unset | Direct manifest URL bypassing GitHub Releases API rate limits |
+| `FALCON_REACH_NOTIFY_WEBHOOK` | unset | Optional Discord/Slack webhook URL for update and rollback events |
+| `FALCON_REACH_GITHUB_TOKEN` | unset | Optional GitHub PAT for private repos or higher API rate limits |
 
 ## Privacy Design
 
@@ -150,12 +166,24 @@ If you run behind Cloudflare and see missing US state data or unlocated (`??`) h
 1. In the Cloudflare dashboard for your zone, go to **Rules > Transform Rules > Managed Transforms** and enable **Add visitor location headers** so `CF-Region-Code` and `CF-IPCity` are sent alongside `CF-IPCountry`.
 2. Ensure your reverse proxy sets `X-Real-IP` / forwards `CF-Connecting-IP` from a peer listed in `FALCON_REACH_TRUST_PROXY_IPS` so `FALCON_REACH_GEOIP_FALLBACK=auto` (or a local `FALCON_REACH_GEOIP_MMDB` database) can resolve direct non-CDN requests and backfill missing US state codes.
 
-## Deployer CLI & Containers
+## Auto-Update Tooling and Deployer CLI
 
-Generate ready-to-run `falcon-reach.env`, systemd unit, reverse-proxy snippet, and embed HTML:
+FalconReach ships the same auto-update stack as `@falcontechnix/weather-fx`:
+
+- **Policy engine and browser loader (`@falcontechnix/falcon-reach/updater`)**: Supports `off`, `notify`, `auto-patch`, `auto-minor`, `auto-major`, `auto-latest`, and `pinned` modes, maintenance windows, SHA-256 verification, and client failure reporting (`loadFalconReachRuntime`, `watchFalconReachRuntime`, `checkManifestUpdate`).
+- **Built-in Rust and Go runtime updater**: Both backends automatically poll or receive signed GitHub webhooks on `/webhooks/falcon-reach`, verify SHA-256 checksums, serve `/falcon-reach-runtime/manifest.json`, quarantine failing commits on `/falcon-reach-runtime/report-failure`, and roll back to the previous verified bundle.
+- **Standalone CLI (`falcon-reach-update`)**: Pulls runtime assets into a static web directory (`--out <dir> --apply` with ETag 304 caching and `--rollback`) or updates npm installations (`--apply --ssh`).
+
+Generate `policy.json`, `falcon-reach.env`, `falconReachRuntime.ts`, systemd units (or static updater timer), reverse-proxy snippets, and `embed.html`:
 
 ```bash
 npx @falcontechnix/falcon-reach falcon-reach-deploy
+```
+
+Check or apply static runtime updates manually:
+
+```bash
+npx @falcontechnix/falcon-reach falcon-reach-update --out /var/www/example.com/falcon-reach-runtime --apply
 ```
 
 Dockerfiles for both backends live under [deploy/Dockerfile.rust](deploy/Dockerfile.rust) and [deploy/Dockerfile.go](deploy/Dockerfile.go).

@@ -11,3 +11,4 @@ export * from './sampleData';
 export * from './mountVanilla';
 export * from './attributionRegistry';
 export * from './runtimeLoader';
+export * from './updatePolicy';

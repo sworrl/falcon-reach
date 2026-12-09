@@ -26,6 +26,7 @@ export default defineConfig({
         index: resolve(import.meta.dirname, 'src/index.ts'),
         core: resolve(import.meta.dirname, 'src/core/index.ts'),
         react: resolve(import.meta.dirname, 'src/react/index.ts'),
+        updater: resolve(import.meta.dirname, 'src/updater/index.ts'),
       },
       formats: ['es'],
       fileName: (_format, entryName) => `${entryName}.js`,

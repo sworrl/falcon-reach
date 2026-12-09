@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+import type { UnknownDisplayMode } from './types';
+import { isValidUnknownDisplayMode } from './updatePolicy';
+
 export interface FalconReachRuntimeManifest {
   active?: boolean | undefined;
   version: string;
@@ -7,6 +10,7 @@ export interface FalconReachRuntimeManifest {
   shortSha: string;
   branch: string;
   builtAt: string;
+  prerelease: boolean;
   assets: {
     js: string;
     css: string;
@@ -17,6 +21,8 @@ export interface FalconReachRuntimeManifest {
   };
   jsUrl?: string | undefined;
   cssUrl?: string | undefined;
+  updatedAt?: number | undefined;
+  unknownDisplay?: UnknownDisplayMode | undefined;
 }
 
 export interface LoadedFalconReachRuntime {
@@ -48,6 +54,7 @@ export function normalizeFalconReachManifest(raw: unknown): FalconReachRuntimeMa
     shortSha: typeof r['shortSha'] === 'string' && r['shortSha'] ? r['shortSha'] : commitSha.slice(0, 8),
     branch: typeof r['branch'] === 'string' && r['branch'] ? r['branch'] : 'main',
     builtAt: typeof r['builtAt'] === 'string' ? r['builtAt'] : '',
+    prerelease: Boolean(r['prerelease']),
     assets: { js: jsAsset, css: cssAsset },
     sha256: {
       js: typeof rawSha['js'] === 'string' ? rawSha['js'] : '',
@@ -55,6 +62,10 @@ export function normalizeFalconReachManifest(raw: unknown): FalconReachRuntimeMa
     },
     ...(jsUrl ? { jsUrl } : {}),
     ...(cssUrl ? { cssUrl } : {}),
+    ...(typeof r['updatedAt'] === 'number' ? { updatedAt: r['updatedAt'] } : {}),
+    ...(isValidUnknownDisplayMode(r['unknownDisplay'])
+      ? { unknownDisplay: r['unknownDisplay'] }
+      : {}),
   };
 }
 
@@ -108,11 +119,37 @@ async function verifySha256Url(url: string, expectedHex: string): Promise<boolea
   return gotHex.toLowerCase() === expectedHex.trim().toLowerCase();
 }
 
+function reportRuntimeFailure(
+  reportUrl: string | false | undefined,
+  manifest: FalconReachRuntimeManifest,
+  err: unknown,
+): void {
+  if (!reportUrl || typeof fetch !== 'function') return;
+  const reason = err instanceof Error ? err.message : String(err);
+  try {
+    void fetch(reportUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        commitSha: manifest.commitSha,
+        version: manifest.version,
+        reason: reason.slice(0, 240),
+      }),
+      keepalive: true,
+    }).catch(() => {
+      /* ignore telemetry failures */
+    });
+  } catch {
+    /* ignore */
+  }
+}
+
 export interface LoadFalconReachRuntimeOptions {
   baseUrl?: string | undefined;
   hostReact?: Record<string, unknown> | undefined;
   verifyIntegrity?: boolean | undefined;
   verifySmoke?: boolean | undefined;
+  reportFailureUrl?: string | false | undefined;
 }
 
 /**
@@ -133,6 +170,10 @@ export async function loadFalconReachRuntime(
   if (cached) return cached;
 
   const verifySmoke = options.verifySmoke !== false;
+  const reportUrl =
+    options.reportFailureUrl === false
+      ? false
+      : options.reportFailureUrl ?? resolveAssetUrl(baseUrl, '/falcon-reach-runtime/report-failure');
   const task = (async (): Promise<LoadedFalconReachRuntime> => {
     const jsPath = manifest.jsUrl ?? manifest.assets.js;
     const cssPath = manifest.cssUrl ?? manifest.assets.css;
@@ -172,6 +213,7 @@ export async function loadFalconReachRuntime(
     return await task;
   } catch (err) {
     LOADED_SHAS.delete(manifest.commitSha);
+    reportRuntimeFailure(reportUrl, manifest, err);
     throw err;
   }
 }
@@ -183,6 +225,7 @@ export interface WatchFalconReachRuntimeOptions {
   baseUrl?: string | undefined;
   hostReact?: Record<string, unknown> | undefined;
   verifyIntegrity?: boolean | undefined;
+  reportFailureUrl?: string | false | undefined;
   onUpdate: (loaded: LoadedFalconReachRuntime) => void;
   onError?: ((err: unknown) => void) | undefined;
 }
@@ -208,6 +251,7 @@ export function watchFalconReachRuntime(options: WatchFalconReachRuntimeOptions)
           baseUrl: options.baseUrl,
           hostReact: options.hostReact,
           verifyIntegrity: options.verifyIntegrity,
+          reportFailureUrl: options.reportFailureUrl,
         });
         if (!stopped) {
           activeSha = manifest.commitSha;

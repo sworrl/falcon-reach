@@ -40,6 +40,14 @@ pub struct ServerConfig {
     pub admin_token: Option<String>,
     pub static_dir: Option<PathBuf>,
     pub ignore_bots: bool,
+    pub runtime_dir: Option<PathBuf>,
+    pub repo: Option<String>,
+    pub github_api_url: Option<String>,
+    pub github_token: Option<String>,
+    pub webhook_secret: Option<String>,
+    pub notify_webhook_url: Option<String>,
+    pub policy_file: Option<PathBuf>,
+    pub manifest_url: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -65,6 +73,14 @@ impl Default for ServerConfig {
             admin_token: None,
             static_dir: None,
             ignore_bots: true,
+            runtime_dir: None,
+            repo: None,
+            github_api_url: None,
+            github_token: None,
+            webhook_secret: None,
+            notify_webhook_url: None,
+            policy_file: None,
+            manifest_url: None,
         }
     }
 }
@@ -165,6 +181,48 @@ impl ServerConfig {
         }
         if let Ok(v) = std::env::var("FALCON_REACH_IGNORE_BOTS") {
             cfg.ignore_bots = parse_bool(&v, true);
+        }
+        if let Ok(v) = std::env::var("FALCON_REACH_RUNTIME_DIR")
+            .or_else(|_| std::env::var("FALCON_REACH_DATA_DIR"))
+        {
+            if !v.trim().is_empty() {
+                cfg.runtime_dir = Some(PathBuf::from(v.trim()));
+            }
+        }
+        if let Ok(v) = std::env::var("FALCON_REACH_REPO") {
+            if !v.trim().is_empty() {
+                cfg.repo = Some(v.trim().to_string());
+            }
+        }
+        if let Ok(v) = std::env::var("FALCON_REACH_GITHUB_API_URL") {
+            if !v.trim().is_empty() {
+                cfg.github_api_url = Some(v.trim().to_string());
+            }
+        }
+        if let Ok(v) = std::env::var("FALCON_REACH_GITHUB_TOKEN") {
+            if !v.trim().is_empty() {
+                cfg.github_token = Some(v.trim().to_string());
+            }
+        }
+        if let Ok(v) = std::env::var("FALCON_REACH_WEBHOOK_SECRET") {
+            if !v.trim().is_empty() {
+                cfg.webhook_secret = Some(v.trim().to_string());
+            }
+        }
+        if let Ok(v) = std::env::var("FALCON_REACH_NOTIFY_WEBHOOK") {
+            if !v.trim().is_empty() {
+                cfg.notify_webhook_url = Some(v.trim().to_string());
+            }
+        }
+        if let Ok(v) = std::env::var("FALCON_REACH_POLICY_FILE") {
+            if !v.trim().is_empty() {
+                cfg.policy_file = Some(PathBuf::from(v.trim()));
+            }
+        }
+        if let Ok(v) = std::env::var("FALCON_REACH_MANIFEST_URL") {
+            if !v.trim().is_empty() {
+                cfg.manifest_url = Some(v.trim().to_string());
+            }
         }
 
         let explicit_salt = std::env::var("FALCON_REACH_HASH_SALT").ok();

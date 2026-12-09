@@ -1,6 +1,6 @@
 [package]
 name = "falcon-reach-server"
-version = "1.0.0"
+version = "1.2.0"
 edition = "2021"
 license = "AGPL-3.0-only"
 description = "FalconReach by Falcon Technix primary Rust telemetry ledger and static asset server."

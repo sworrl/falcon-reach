@@ -108,3 +108,50 @@ jobs:
       - name: Run Go tests
         working-directory: backends/go
         run: go test -v ./...
+
+  release-binaries:
+    needs: [frontend-and-pii, rust-backend, go-backend]
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Go 1.24
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache-dependency-path: backends/go/go.sum
+
+      - name: Build Rust Linux amd64 binary
+        working-directory: backends/rust
+        run: |
+          cargo build --release
+          mkdir -p ../../dist/binaries
+          cp target/release/falcon-reach-server ../../dist/binaries/falcon-reach-server-linux-amd64
+
+      - name: Cross-compile static Go backup binaries
+        working-directory: backends/go
+        run: |
+          mkdir -p ../../dist/binaries
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o ../../dist/binaries/falcon-reach-server-go-linux-amd64 ./cmd/falcon-reach-server
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o ../../dist/binaries/falcon-reach-server-go-linux-arm64 ./cmd/falcon-reach-server
+          (cd ../../dist/binaries && sha256sum falcon-reach-server-linux-amd64 falcon-reach-server-go-linux-amd64 falcon-reach-server-go-linux-arm64 > binaries.sha256)
+
+      - name: Upload server binaries to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="latest-runtime"
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          gh release upload "$TAG" \
+            dist/binaries/falcon-reach-server-linux-amd64 \
+            dist/binaries/falcon-reach-server-go-linux-amd64 \
+            dist/binaries/falcon-reach-server-go-linux-arm64 \
+            dist/binaries/binaries.sha256 \
+            --clobber

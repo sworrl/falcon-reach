@@ -1,6 +1,6 @@
 {
   "name": "@falcontechnix/falcon-reach",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "FalconReach by Falcon Technix: privacy-first visitor map ledger with US flag-fabric loupe, 24h activity sparkline, Rust primary backend, and Go backup.",
   "license": "AGPL-3.0-only",
   "type": "module",
@@ -17,10 +17,15 @@
       "types": "./dist/react/index.d.ts",
       "import": "./dist/react.js"
     },
+    "./updater": {
+      "types": "./dist/updater/index.d.ts",
+      "import": "./dist/updater.js"
+    },
     "./styles.css": "./dist/styles.css",
     "./assets/*": "./assets/*"
   },
   "bin": {
+    "falcon-reach-update": "./bin/falcon-reach-update.mjs",
     "falcon-reach-deploy": "./bin/falcon-reach-deploy.mjs"
   },
   "files": [

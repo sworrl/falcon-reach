@@ -28,6 +28,14 @@ import {
   usVeilOpacity,
   verifyCommercialLicenseKey,
 } from '../dist/core.js';
+import {
+  DEFAULT_UPDATE_POLICY,
+  evaluateUpdateDecision,
+  isTriggerPermitted,
+  isWithinMaintenanceWindow,
+  normalizeRuntimeManifest,
+  normalizeUpdatePolicy,
+} from '../dist/updater.js';
 
 const ROOT = resolve(import.meta.dirname, '..');
 
@@ -175,4 +183,52 @@ test('Runtime manifest normalizer and safe attribution registration handle non-b
   const handle = registerFalconReachAttribution();
   handle.updateTheme(false);
   handle.unregister();
+});
+
+test('Auto-update policy engine evaluates modes, maintenance windows, and triggers', () => {
+  const normalized = normalizeUpdatePolicy({
+    mode: 'auto-minor',
+    unknownDisplay: 'footnote',
+    pollIntervalMinutes: 99999,
+  });
+  assert.equal(normalized.unknownDisplay, 'footnote');
+  assert.equal(normalized.pollIntervalMinutes, 10080);
+  assert.equal(normalized.repo, DEFAULT_UPDATE_POLICY.repo);
+
+  const dPatch = evaluateUpdateDecision(
+    normalized,
+    { version: '1.1.0', commitSha: 'aaaa000011112222' },
+    { version: '1.1.1', commitSha: 'bbbb1111cccc2222' },
+    new Date('2026-12-08T03:00:00Z'),
+  );
+  assert.equal(dPatch.shouldApply, true);
+  assert.equal(dPatch.bump, 'patch');
+
+  const dMajor = evaluateUpdateDecision(
+    normalized,
+    { version: '1.1.0', commitSha: 'aaaa000011112222' },
+    { version: '2.0.0', commitSha: 'dddd3333eeee4444' },
+    new Date('2026-12-08T03:00:00Z'),
+  );
+  assert.equal(dMajor.hasUpdate, true);
+  assert.equal(dMajor.shouldApply, false);
+
+  const overnightWin = { enabled: true, startHourUtc: 22, endHourUtc: 4, daysOfWeek: [0, 1, 2, 3, 4, 5, 6] };
+  assert.equal(isWithinMaintenanceWindow(overnightWin, new Date('2026-12-08T23:30:00Z')), true);
+  assert.equal(isWithinMaintenanceWindow(overnightWin, new Date('2026-12-08T12:00:00Z')), false);
+
+  const webhookOnly = normalizeUpdatePolicy({ trigger: 'webhook' });
+  assert.equal(isTriggerPermitted(webhookOnly, 'webhook'), true);
+  assert.equal(isTriggerPermitted(webhookOnly, 'poll'), false);
+  assert.equal(isTriggerPermitted(webhookOnly, 'manual'), true);
+
+  const runtimeManifest = normalizeRuntimeManifest({
+    version: '1.2.0',
+    commitSha: '1234567890abcdef',
+    unknownDisplay: 'hide',
+    updatedAt: 1780000000,
+    assets: { js: '/falcon-reach-runtime/1234567890abcdef/falcon-reach-runtime.js', css: '' },
+  });
+  assert.equal(runtimeManifest?.unknownDisplay, 'hide');
+  assert.equal(runtimeManifest?.updatedAt, 1780000000);
 });

@@ -5,18 +5,22 @@ use crate::geo::{
     extract_client_ip, extract_edge_geo, hash_visitor_uid, is_bot_or_prefetch, GeoResolver,
     ResolvedGeo,
 };
+use crate::policy::Policy;
 use crate::ratelimit::TrafficGuards;
 use crate::store::{format_day, normalize_site_filter, VisitRecord, VisitStore};
+use crate::updater::{is_valid_hex_sha, verify_webhook_signature, RuntimeUpdater, UpdaterConfig};
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, Query, State};
+use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
-use axum::response::IntoResponse;
-use axum::routing::{get, post};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
 use serde::Deserialize;
+use std::fs;
 use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
@@ -44,6 +48,7 @@ pub struct AppState {
     pub store: Arc<VisitStore>,
     pub guards: Arc<TrafficGuards>,
     pub geo: GeoResolver,
+    pub updater: Arc<RuntimeUpdater>,
     metrics: Arc<MetricsCounters>,
 }
 
@@ -56,11 +61,32 @@ impl AppState {
             config.rate_limit_burst,
             config.dedup_secs,
         ));
+        let runtime_dir = config.runtime_dir.clone().unwrap_or_else(|| {
+            config
+                .db_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .join("runtime")
+        });
+        let updater = Arc::new(RuntimeUpdater::new(UpdaterConfig {
+            data_dir: runtime_dir,
+            repo: config.repo.clone(),
+            github_api_base: config.github_api_url.clone(),
+            github_token: config.github_token.clone(),
+            webhook_secret: config.webhook_secret.clone(),
+            notify_webhook_url: config.notify_webhook_url.clone(),
+            policy_file_path: config.policy_file.clone(),
+            manifest_url: config.manifest_url.clone(),
+            failure_threshold: None,
+            default_policy: None,
+        })?);
         Ok(Self {
             config,
             store,
             guards,
             geo,
+            updater,
             metrics: Arc::new(MetricsCounters::default()),
         })
     }
@@ -78,19 +104,39 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/export", get(handle_export))
         .route("/api/import", post(handle_import))
         .route("/metrics", get(handle_metrics))
-        .layer(cors)
-        .with_state(state.clone());
+        .route("/falcon-reach-runtime/manifest.json", get(handle_runtime_manifest))
+        .route("/falcon-reach-runtime/report-failure", post(handle_runtime_report_failure))
+        .route("/falcon-reach-runtime/:sha/:file", get(handle_runtime_asset))
+        .route("/webhooks/falcon-reach", post(handle_github_webhook));
+
+    if state
+        .config
+        .admin_token
+        .as_deref()
+        .map(|t| !t.is_empty())
+        .unwrap_or(false)
+    {
+        router = router
+            .route("/api/falcon-reach/status", get(handle_admin_updater_status))
+            .route(
+                "/api/falcon-reach/policy",
+                put(handle_admin_updater_policy).post(handle_admin_updater_policy),
+            )
+            .route("/api/falcon-reach/check", post(handle_admin_updater_check))
+            .route("/api/falcon-reach/apply", post(handle_admin_updater_apply))
+            .route("/api/falcon-reach/rollback", post(handle_admin_updater_rollback));
+    }
 
     if let Some(static_dir) = &state.config.static_dir {
         router = router.nest_service("/assets", ServeDir::new(static_dir));
     }
 
-    router
+    router.layer(cors).with_state(state)
 }
 
 fn build_cors(origins: &[String]) -> CorsLayer {
     let base = CorsLayer::new()
-        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::OPTIONS])
         .allow_headers(Any);
     if origins.iter().any(|o| o == "*") {
         base.allow_origin(Any)
@@ -382,4 +428,241 @@ fn is_admin_authorized(headers: &HeaderMap, expected_token: Option<&str>) -> boo
     let a = provided.as_bytes();
     let b = expected.as_bytes();
     a.len() == b.len() && bool::from(a.ct_eq(b))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApplyBody {
+    #[serde(default)]
+    r#ref: String,
+    force: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReportFailureBody {
+    #[serde(default)]
+    commit_sha: String,
+    #[serde(default)]
+    reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkflowRunEvent {
+    #[serde(default)]
+    action: String,
+    workflow_run: Option<WorkflowRunInfo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkflowRunInfo {
+    #[serde(default)]
+    conclusion: String,
+}
+
+async fn handle_runtime_manifest(State(state): State<AppState>) -> Response {
+    let st = state.updater.status().await;
+    let short = &st.active_sha[..st.active_sha.len().min(8)];
+    let (js_url, css_url) = if !st.active_sha.is_empty() {
+        (
+            format!("/falcon-reach-runtime/{}/falcon-reach-runtime.js", st.active_sha),
+            format!("/falcon-reach-runtime/{}/falcon-reach-runtime.css", st.active_sha),
+        )
+    } else {
+        (String::new(), String::new())
+    };
+    let mut payload = serde_json::json!({
+        "active": !st.active_sha.is_empty(),
+        "version": st.active_version,
+        "commitSha": st.active_sha,
+        "shortSha": short,
+        "unknownDisplay": st.policy.unknown_display,
+        "updatedAt": st.last_update_at,
+        "assets": {
+            "js": js_url,
+            "css": css_url,
+        },
+        "sha256": {
+            "js": st.active_js_sha256,
+            "css": st.active_css_sha256,
+        },
+    });
+    if !st.active_sha.is_empty() {
+        payload["jsUrl"] = serde_json::json!(js_url);
+        payload["cssUrl"] = serde_json::json!(css_url);
+    }
+    (
+        StatusCode::OK,
+        [(CACHE_CONTROL, "no-store")],
+        Json(payload),
+    )
+        .into_response()
+}
+
+async fn handle_runtime_report_failure(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ReportFailureBody>,
+) -> Response {
+    let client_key = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("client");
+    let res = state
+        .updater
+        .report_client_failure(&body.commit_sha, &body.reason, client_key)
+        .await;
+    (StatusCode::OK, Json(res)).into_response()
+}
+
+async fn handle_runtime_asset(
+    State(state): State<AppState>,
+    AxumPath((sha, file)): AxumPath<(String, String)>,
+) -> Response {
+    let sha_lower = sha.to_ascii_lowercase();
+    if !is_valid_hex_sha(&sha_lower) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let content_type = match file.as_str() {
+        "falcon-reach-runtime.js" => "application/javascript; charset=utf-8",
+        "falcon-reach-runtime.css" => "text/css; charset=utf-8",
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let disk_path = state.updater.base_dir().join("releases").join(sha_lower).join(file);
+    let Ok(bytes) = fs::read(disk_path) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    (
+        StatusCode::OK,
+        [
+            (CONTENT_TYPE, content_type),
+            (CACHE_CONTROL, "public, max-age=31536000, immutable"),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+async fn handle_github_webhook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if state.updater.webhook_secret().is_empty() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": "webhook secret not configured"})),
+        )
+            .into_response();
+    }
+    let sig = headers
+        .get("X-Hub-Signature-256")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !verify_webhook_signature(state.updater.webhook_secret(), &body, sig) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "invalid signature"})),
+        )
+            .into_response();
+    }
+
+    let evt = headers
+        .get("X-GitHub-Event")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if evt == "ping" {
+        return (StatusCode::OK, Json(serde_json::json!({"ok": true, "event": "ping"}))).into_response();
+    }
+    if evt != "push" && evt != "release" && evt != "workflow_run" {
+        return (StatusCode::OK, Json(serde_json::json!({"ok": true, "ignored": evt}))).into_response();
+    }
+    if evt == "workflow_run" {
+        if let Ok(wr) = serde_json::from_slice::<WorkflowRunEvent>(&body) {
+            let conclusion = wr.workflow_run.map(|w| w.conclusion).unwrap_or_default();
+            if wr.action != "completed" || conclusion != "success" {
+                return (
+                    StatusCode::OK,
+                    Json(serde_json::json!({"ok": true, "ignored": "workflow_run not completed/success"})),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    match state.updater.check_or_apply("webhook", false, "").await {
+        Ok(res) => {
+            if evt == "push" && !res["applied"].as_bool().unwrap_or(false) {
+                let updater = state.updater.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(45)).await;
+                    let _ = updater.check_or_apply("webhook", false, "").await;
+                });
+            }
+            (StatusCode::OK, Json(res)).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({"error": err})),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_admin_updater_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !is_admin_authorized(&headers, state.config.admin_token.as_deref()) {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauthorized"}))).into_response();
+    }
+    let st = state.updater.status().await;
+    (StatusCode::OK, Json(serde_json::json!({"ok": true, "status": st}))).into_response()
+}
+
+async fn handle_admin_updater_policy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(policy): Json<Policy>,
+) -> Response {
+    if !is_admin_authorized(&headers, state.config.admin_token.as_deref()) {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauthorized"}))).into_response();
+    }
+    let norm = state.updater.set_policy(policy).await;
+    (StatusCode::OK, Json(serde_json::json!({"ok": true, "policy": norm}))).into_response()
+}
+
+async fn handle_admin_updater_check(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !is_admin_authorized(&headers, state.config.admin_token.as_deref()) {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauthorized"}))).into_response();
+    }
+    match state.updater.check_or_apply("manual", false, "").await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": err}))).into_response(),
+    }
+}
+
+async fn handle_admin_updater_apply(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<ApplyBody>>,
+) -> Response {
+    if !is_admin_authorized(&headers, state.config.admin_token.as_deref()) {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauthorized"}))).into_response();
+    }
+    let (target_ref, force) = match body {
+        Some(Json(b)) => (b.r#ref.trim().to_string(), b.force.unwrap_or(true)),
+        None => (String::new(), true),
+    };
+    match state.updater.check_or_apply("manual", force, &target_ref).await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": err}))).into_response(),
+    }
+}
+
+async fn handle_admin_updater_rollback(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !is_admin_authorized(&headers, state.config.admin_token.as_deref()) {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauthorized"}))).into_response();
+    }
+    match state.updater.rollback().await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": err}))).into_response(),
+    }
 }

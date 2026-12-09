@@ -16,6 +16,7 @@ async fn main() {
     let db_path = config.db_path.display().to_string();
 
     let state = AppState::new(config).expect("failed to initialize FalconReach state");
+    let _poller = state.updater.clone().spawn_poller();
     let app = build_router(state);
 
     let listener = TcpListener::bind(&listen_addr)
