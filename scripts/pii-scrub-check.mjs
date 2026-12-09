@@ -59,7 +59,7 @@ const FORBIDDEN_PATTERNS = [
   { name: 'internal-host-focaccia', re: /\bfocaccia\b/i },
   { name: 'internal-host-sumu', re: /\bsumu\b/i },
   { name: 'vlan-subnet', re: /10\.241\.64\./ },
-  { name: 'lan-subnet', re: /192\.168\./ },
+  { name: 'lan-subnet', re: /192\.168\.[0-9./]+/g, allow: ['192.168.0.0/16'] },
   { name: 'windows-user-path', re: /C:\\Users\\/i },
   { name: 'paypal-merchant', re: /N89YGJE3AYHNA/ },
   { name: 'legacy-salt', re: /fogbank-line-1994/ },

@@ -14,6 +14,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { gunzipSync } from 'node:zlib';
 import {
   DEFAULT_UPDATE_POLICY,
   evaluateUpdateDecision,
@@ -21,7 +22,15 @@ import {
 } from '../dist/updater.js';
 
 function parseArgs(argv) {
-  const args = { check: false, apply: false, json: false, rollback: false, ssh: false, help: false };
+  const args = {
+    check: false,
+    apply: false,
+    json: false,
+    rollback: false,
+    ssh: false,
+    help: false,
+    geoip: false,
+  };
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i];
     if (k === '--check') args.check = true;
@@ -29,14 +38,136 @@ function parseArgs(argv) {
     else if (k === '--json') args.json = true;
     else if (k === '--rollback') args.rollback = true;
     else if (k === '--ssh') args.ssh = true;
+    else if (k === '--geoip') args.geoip = true;
     else if (k === '--help' || k === '-h') args.help = true;
     else if (k === '--policy' && argv[i + 1]) args.policyPath = argv[++i];
     else if (k === '--manifest-url' && argv[i + 1]) args.manifestUrl = argv[++i];
     else if (k === '--repo' && argv[i + 1]) args.repo = argv[++i];
     else if (k === '--out' && argv[i + 1]) args.outDir = argv[++i];
+    else if (k === '--geoip-out' && argv[i + 1]) args.geoipOut = argv[++i];
+    else if (k === '--geoip-url' && argv[i + 1]) args.geoipUrl = argv[++i];
     else if (k === '--api-base' && argv[i + 1]) args.apiBase = argv[++i];
   }
   return args;
+}
+
+function extractMmdbFromArchive(buf) {
+  let raw = buf;
+  if (raw.length >= 2 && raw[0] === 0x1f && raw[1] === 0x8b) {
+    raw = gunzipSync(raw);
+  }
+  if (raw.length > 265 && raw.subarray(257, 262).toString('ascii') === 'ustar') {
+    let offset = 0;
+    while (offset + 512 <= raw.length) {
+      const header = raw.subarray(offset, offset + 512);
+      if (header.every((b) => b === 0)) break;
+      const name = header.subarray(0, 100).toString('utf8').replace(/\0.*$/, '');
+      const sizeStr = header.subarray(124, 136).toString('ascii').replace(/\0.*$/, '').trim();
+      const size = Number.parseInt(sizeStr || '0', 8) || 0;
+      const dataStart = offset + 512;
+      const dataEnd = dataStart + size;
+      if (name.toLowerCase().endsWith('.mmdb') && size > 128 && dataEnd <= raw.length) {
+        return raw.subarray(dataStart, dataEnd);
+      }
+      const padded = Math.ceil(size / 512) * 512;
+      offset = dataStart + padded;
+    }
+    throw new Error('tar archive contained no .mmdb file');
+  }
+  return raw;
+}
+
+async function runGeoipSeed(args) {
+  const targetDir = resolve(args.geoipOut || args.outDir || './data/runtime/geoip');
+  mkdirSync(targetDir, { recursive: true });
+
+  const now = new Date();
+  const curYM = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}`;
+  const prevDate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1));
+  const prevYM = `${prevDate.getUTCFullYear()}-${String(prevDate.getUTCMonth() + 1).padStart(2, '0')}`;
+  const licenseKey = process.env.FALCON_REACH_MAXMIND_LICENSE_KEY || '';
+  const editionId = process.env.FALCON_REACH_MAXMIND_EDITION_ID || 'GeoLite2-City';
+
+  const urls = args.geoipUrl
+    ? [args.geoipUrl]
+    : [
+        ...(licenseKey
+          ? [
+              `https://download.maxmind.com/app/geoip_download?edition_id=${editionId}&license_key=${licenseKey}&suffix=tar.gz`,
+            ]
+          : []),
+        `https://download.db-ip.com/free/dbip-city-lite-${curYM}.mmdb.gz`,
+        `https://download.db-ip.com/free/dbip-city-lite-${prevYM}.mmdb.gz`,
+        'https://github.com/P3TERX/GeoLite.mmdb/releases/latest/download/GeoLite2-City.mmdb',
+        'https://cdn.jsdelivr.net/npm/dbip-city-lite/dbip-city-lite.mmdb.gz',
+        'https://cdn.jsdelivr.net/npm/geolite2-city/GeoLite2-City.mmdb.gz',
+      ];
+
+  let mmdbBuf = null;
+  let sourceUrl = '';
+  let lastErr = 'no GeoIP source succeeded';
+  for (const url of urls) {
+    try {
+      const res = await fetch(url, { headers: { 'User-Agent': 'falcon-reach-updater' } });
+      if (!res.ok) {
+        lastErr = `${url}: HTTP ${res.status}`;
+        continue;
+      }
+      const raw = Buffer.from(await res.arrayBuffer());
+      const unpacked = extractMmdbFromArchive(raw);
+      if (unpacked.length < 128) {
+        lastErr = `${url}: unpacked MMDB too small`;
+        continue;
+      }
+      mmdbBuf = unpacked;
+      sourceUrl = url;
+      break;
+    } catch (err) {
+      lastErr = `${url}: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+  if (!mmdbBuf) {
+    console.error(`Failed to fetch GeoIP MMDB: ${lastErr}`);
+    process.exit(2);
+  }
+
+  const mmdbDest = join(targetDir, 'falcon-reach-geoip.mmdb');
+  const stage = join(targetDir, `.staging-${Date.now()}.mmdb`);
+  writeFileSync(stage, mmdbBuf);
+  if (existsSync(mmdbDest)) rmSync(mmdbDest, { force: true });
+  renameSync(stage, mmdbDest);
+
+  let torCount = 0;
+  for (const torUrl of ['https://check.torproject.org/torbulkexitlist', 'https://www.dan.me.uk/torlist/?exit']) {
+    try {
+      const res = await fetch(torUrl, { headers: { 'User-Agent': 'falcon-reach-updater' } });
+      if (!res.ok) continue;
+      const text = await res.text();
+      const lines = text
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l && !l.startsWith('#'));
+      if (lines.length > 0) {
+        writeAtomic(join(targetDir, 'tor-exits.txt'), text);
+        torCount = lines.length;
+        break;
+      }
+    } catch {
+      /* continue */
+    }
+  }
+
+  const out = {
+    ok: true,
+    mmdbPath: mmdbDest,
+    sourceUrl,
+    sizeBytes: mmdbBuf.length,
+    sha256: sha256Hex(mmdbBuf),
+    torExitCount: torCount,
+  };
+  if (args.json) writeFileSync(process.stdout.fd, JSON.stringify(out, null, 2) + '\n');
+  else console.log(`GeoIP DB saved to ${mmdbDest} (${mmdbBuf.length} bytes) torExits=${torCount} source=${sourceUrl}`);
+  process.exit(0);
 }
 
 function sha256Hex(buf) {
@@ -108,9 +239,14 @@ if (args.help) {
       '  falcon-reach-update [--check | --apply | --rollback] [--out <dir>] [--policy <file>]',
       '                      [--manifest-url <url>] [--repo <owner/repo>] [--api-base <url>]',
       '                      [--ssh] [--json]',
+      '  falcon-reach-update --geoip [--geoip-out <dir>] [--geoip-url <url>] [--json]',
     ].join('\n'),
   );
   process.exit(0);
+}
+
+if (args.geoip) {
+  await runGeoipSeed(args);
 }
 
 const policyRaw =

@@ -34,6 +34,9 @@ func main() {
 	if srv.Updater() != nil {
 		go srv.Updater().StartPoller(pollerCtx)
 	}
+	if srv.GeoIP() != nil {
+		go srv.GeoIP().StartUpdater(pollerCtx)
+	}
 
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,

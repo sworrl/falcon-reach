@@ -17,6 +17,7 @@ async fn main() {
 
     let state = AppState::new(config).expect("failed to initialize FalconReach state");
     let _poller = state.updater.clone().spawn_poller();
+    let _geoip_updater = state.geo.db().clone().spawn_updater();
     let app = build_router(state);
 
     let listener = TcpListener::bind(&listen_addr)

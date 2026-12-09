@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use crate::config::{SaltMode, ServerConfig};
+use crate::config::{canonicalize_ip, SaltMode, ServerConfig};
 use crate::geo::{
-    extract_client_ip, extract_edge_geo, hash_visitor_uid, is_bot_or_prefetch, GeoResolver,
-    ResolvedGeo,
+    extract_client_ip_detailed, extract_edge_geo, hash_visitor_uid, is_bot_or_prefetch,
+    is_private_or_local_ip, is_public_ip, GeoResolver, ResolvedGeo,
 };
+use crate::geoip_db::{GeoIpDbConfig, GeoResolutionSource};
 use crate::policy::Policy;
 use crate::ratelimit::TrafficGuards;
 use crate::store::{format_day, normalize_site_filter, VisitRecord, VisitStore};
@@ -37,6 +38,7 @@ const TRANSPARENT_GIF_1X1: &[u8] = &[
 struct MetricsCounters {
     visits_recorded: AtomicU64,
     visits_skipped_bot: AtomicU64,
+    visits_skipped_private_ip: AtomicU64,
     visits_deduped: AtomicU64,
     visits_rate_limited: AtomicU64,
     visitor_queries: AtomicU64,
@@ -54,13 +56,6 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(config: ServerConfig) -> Result<Self, String> {
-        let geo = GeoResolver::new(config.geoip_mmdb.as_deref())?;
-        let store = Arc::new(VisitStore::open(&config.db_path, config.cache_ttl_secs)?);
-        let guards = Arc::new(TrafficGuards::new(
-            config.rate_limit_per_min,
-            config.rate_limit_burst,
-            config.dedup_secs,
-        ));
         let runtime_dir = config.runtime_dir.clone().unwrap_or_else(|| {
             config
                 .db_path
@@ -69,6 +64,24 @@ impl AppState {
                 .unwrap_or_else(|| Path::new("."))
                 .join("runtime")
         });
+        let geo = GeoResolver::from_db_config(GeoIpDbConfig {
+            data_dir: runtime_dir.join("geoip"),
+            explicit_mmdb: config.geoip_mmdb.clone(),
+            auto_update: config.geoip_auto_update,
+            update_hours: config.geoip_update_hours,
+            mmdb_url: config.geoip_mmdb_url.clone(),
+            maxmind_license_key: config.maxmind_license_key.clone(),
+            maxmind_edition_id: config.maxmind_edition_id.clone(),
+            tor_list_enabled: config.geoip_tor_list,
+            tor_list_url: config.geoip_tor_url.clone(),
+            fallback_mode: config.geoip_fallback.as_str().to_string(),
+        })?;
+        let store = Arc::new(VisitStore::open(&config.db_path, config.cache_ttl_secs)?);
+        let guards = Arc::new(TrafficGuards::new(
+            config.rate_limit_per_min,
+            config.rate_limit_burst,
+            config.dedup_secs,
+        ));
         let updater = Arc::new(RuntimeUpdater::new(UpdaterConfig {
             data_dir: runtime_dir,
             repo: config.repo.clone(),
@@ -124,7 +137,14 @@ pub fn build_router(state: AppState) -> Router {
             )
             .route("/api/falcon-reach/check", post(handle_admin_updater_check))
             .route("/api/falcon-reach/apply", post(handle_admin_updater_apply))
-            .route("/api/falcon-reach/rollback", post(handle_admin_updater_rollback));
+            .route("/api/falcon-reach/rollback", post(handle_admin_updater_rollback))
+            .route("/api/falcon-reach/geoip/status", get(handle_admin_geoip_status))
+            .route("/api/falcon-reach/geoip/update", post(handle_admin_geoip_update))
+            .route("/api/falcon-reach/geoip/lookup", post(handle_admin_geoip_lookup))
+            .route(
+                "/api/falcon-reach/backfill-unknowns",
+                post(handle_admin_backfill_unknowns),
+            );
     }
 
     if let Some(static_dir) = &state.config.static_dir {
@@ -230,7 +250,35 @@ async fn record_visit_internal(
         );
     }
 
-    let ip = extract_client_ip(headers, peer_ip, &state.config.trust_proxy_ips);
+    let extracted = extract_client_ip_detailed(headers, peer_ip, &state.config.trust_proxy_ips);
+    let ip = extracted.ip;
+    let edge_geo = if state.config.trust_edge_headers {
+        extract_edge_geo(headers)
+    } else {
+        ResolvedGeo::default()
+    };
+
+    if state.config.ignore_private_ips && edge_geo.country == "??" {
+        if let Ok(parsed) = ip.parse::<IpAddr>() {
+            if is_private_or_local_ip(parsed) {
+                state
+                    .metrics
+                    .visits_skipped_private_ip
+                    .fetch_add(1, Ordering::Relaxed);
+                let reason = if !extracted.peer_trusted && extracted.had_forwarded_headers {
+                    GeoResolutionSource::UntrustedProxy
+                } else {
+                    GeoResolutionSource::PrivateIp
+                };
+                state.geo.db().record_resolution(reason);
+                return (
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "ok": true, "ignored": "private_ip" })),
+                );
+            }
+        }
+    }
+
     if !state.guards.allow_rate(&ip) {
         state.metrics.visits_rate_limited.fetch_add(1, Ordering::Relaxed);
         return (
@@ -255,16 +303,26 @@ async fn record_visit_internal(
         );
     }
 
-    let edge_geo = if state.config.trust_edge_headers {
-        extract_edge_geo(headers)
-    } else {
-        ResolvedGeo::default()
-    };
-
-    let geo = state
+    let (mut geo, mut source) = state
         .geo
-        .resolve_missing(&ip, state.config.geoip_fallback, edge_geo)
+        .resolve_with_source(
+            &ip,
+            state.config.geoip_fallback,
+            edge_geo,
+            extracted.peer_trusted,
+            extracted.had_forwarded_headers,
+        )
         .await;
+
+    if geo.country == "??" {
+        if let Ok(Some((cc, reg, city))) = state.store.lookup_known_geo_by_uid(&uid) {
+            geo.country = cc;
+            geo.region = reg;
+            geo.city = city;
+            source = GeoResolutionSource::UidReuse;
+        }
+    }
+    state.geo.db().record_resolution(source);
 
     let rec = VisitRecord {
         ts: now,
@@ -391,22 +449,48 @@ async fn handle_import(
 
 async fn handle_metrics(State(state): State<AppState>) -> impl IntoResponse {
     let m = &state.metrics;
+    let d = state.geo.db().diagnostics_snapshot();
     let body = format!(
         "# TYPE falcon_reach_visits_recorded_total counter\n\
          falcon_reach_visits_recorded_total {}\n\
          # TYPE falcon_reach_visits_skipped_bot_total counter\n\
          falcon_reach_visits_skipped_bot_total {}\n\
+         # TYPE falcon_reach_visits_skipped_private_ip_total counter\n\
+         falcon_reach_visits_skipped_private_ip_total {}\n\
          # TYPE falcon_reach_visits_deduped_total counter\n\
          falcon_reach_visits_deduped_total {}\n\
          # TYPE falcon_reach_visits_rate_limited_total counter\n\
          falcon_reach_visits_rate_limited_total {}\n\
          # TYPE falcon_reach_visitor_queries_total counter\n\
-         falcon_reach_visitor_queries_total {}\n",
+         falcon_reach_visitor_queries_total {}\n\
+         # TYPE falcon_reach_geo_resolved_total counter\n\
+         falcon_reach_geo_resolved_total{{source=\"edge\"}} {}\n\
+         falcon_reach_geo_resolved_total{{source=\"mmdb\"}} {}\n\
+         falcon_reach_geo_resolved_total{{source=\"tor_list\"}} {}\n\
+         falcon_reach_geo_resolved_total{{source=\"ipapi\"}} {}\n\
+         falcon_reach_geo_resolved_total{{source=\"secondary\"}} {}\n\
+         falcon_reach_geo_resolved_total{{source=\"uid_reuse\"}} {}\n\
+         # TYPE falcon_reach_geo_unknown_total counter\n\
+         falcon_reach_geo_unknown_total{{reason=\"private_ip\"}} {}\n\
+         falcon_reach_geo_unknown_total{{reason=\"untrusted_proxy\"}} {}\n\
+         falcon_reach_geo_unknown_total{{reason=\"rate_limited\"}} {}\n\
+         falcon_reach_geo_unknown_total{{reason=\"lookup_miss\"}} {}\n",
         m.visits_recorded.load(Ordering::Relaxed),
         m.visits_skipped_bot.load(Ordering::Relaxed),
+        m.visits_skipped_private_ip.load(Ordering::Relaxed),
         m.visits_deduped.load(Ordering::Relaxed),
         m.visits_rate_limited.load(Ordering::Relaxed),
         m.visitor_queries.load(Ordering::Relaxed),
+        d.resolved_edge,
+        d.resolved_mmdb,
+        d.resolved_tor_list,
+        d.resolved_ipapi,
+        d.resolved_secondary,
+        d.resolved_uid_reuse,
+        d.unknown_private_ip,
+        d.unknown_untrusted_proxy,
+        d.unknown_rate_limited,
+        d.unknown_lookup_miss,
     );
     (
         StatusCode::OK,
@@ -664,5 +748,144 @@ async fn handle_admin_updater_rollback(State(state): State<AppState>, headers: H
     match state.updater.rollback().await {
         Ok(res) => (StatusCode::OK, Json(res)).into_response(),
         Err(err) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": err}))).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct GeoLookupBody {
+    ip: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct BackfillBody {
+    site: Option<String>,
+    prune_remaining: Option<bool>,
+}
+
+async fn handle_admin_geoip_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !is_admin_authorized(&headers, state.config.admin_token.as_deref()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "unauthorized"})),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "geoip": state.geo.db().status(),
+            "diagnostics": state.geo.db().diagnostics_snapshot(),
+        })),
+    )
+        .into_response()
+}
+
+async fn handle_admin_geoip_update(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !is_admin_authorized(&headers, state.config.admin_token.as_deref()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "unauthorized"})),
+        )
+            .into_response();
+    }
+    match state.geo.db().update_now(true).await {
+        Ok(st) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "geoip": st,
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({"error": err, "geoip": state.geo.db().status()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_admin_geoip_lookup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<GeoLookupBody>,
+) -> Response {
+    if !is_admin_authorized(&headers, state.config.admin_token.as_deref()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "unauthorized"})),
+        )
+            .into_response();
+    }
+    let Ok(raw_ip) = body.ip.trim().parse::<IpAddr>() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "invalid IP address"})),
+        )
+            .into_response();
+    };
+    let canon = canonicalize_ip(raw_ip);
+    let canon_str = canon.to_string();
+    let (geo, source) = state
+        .geo
+        .resolve_with_source(
+            &canon_str,
+            state.config.geoip_fallback,
+            ResolvedGeo::default(),
+            true,
+            false,
+        )
+        .await;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "ip": canon_str,
+            "isPublic": is_public_ip(canon),
+            "isPrivate": is_private_or_local_ip(canon),
+            "isTor": state.geo.db().is_tor_exit(canon),
+            "country": geo.country,
+            "region": geo.region,
+            "city": geo.city,
+            "source": source.as_str(),
+        })),
+    )
+        .into_response()
+}
+
+async fn handle_admin_backfill_unknowns(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<BackfillBody>>,
+) -> Response {
+    if !is_admin_authorized(&headers, state.config.admin_token.as_deref()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "unauthorized"})),
+        )
+            .into_response();
+    }
+    let (site, prune) = match body {
+        Some(Json(b)) => (b.site, b.prune_remaining.unwrap_or(false)),
+        None => (None, false),
+    };
+    match state.store.backfill_unknowns(site.as_deref(), prune) {
+        Ok(report) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "backfilled": report.backfilled,
+                "pruned": report.pruned,
+                "remainingUnknowns": report.remaining_unknowns,
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": err})),
+        )
+            .into_response(),
     }
 }

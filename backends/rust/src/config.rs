@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use chrono_tz::Tz;
-use std::collections::HashSet;
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -21,6 +20,178 @@ pub enum GeoIpFallback {
     None,
 }
 
+impl GeoIpFallback {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            GeoIpFallback::Auto => "auto",
+            GeoIpFallback::Mmdb => "mmdb",
+            GeoIpFallback::IpApi => "ip-api",
+            GeoIpFallback::None => "none",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CidrRule {
+    V4 { net: u32, mask: u32 },
+    V6 { net: u128, mask: u128 },
+}
+
+impl CidrRule {
+    fn from_cidr(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        if let Some((ip_str, bits_str)) = s.split_once('/') {
+            let ip = canonicalize_ip(ip_str.trim().parse::<IpAddr>().ok()?);
+            let bits: u32 = bits_str.trim().parse().ok()?;
+            match ip {
+                IpAddr::V4(v4) if bits <= 32 => {
+                    let mask = if bits == 0 { 0 } else { u32::MAX << (32 - bits) };
+                    let net = u32::from(v4) & mask;
+                    Some(CidrRule::V4 { net, mask })
+                }
+                IpAddr::V6(v6) if bits <= 128 => {
+                    let mask = if bits == 0 { 0 } else { u128::MAX << (128 - bits) };
+                    let net = u128::from(v6) & mask;
+                    Some(CidrRule::V6 { net, mask })
+                }
+                _ => None,
+            }
+        } else {
+            let ip = canonicalize_ip(s.parse::<IpAddr>().ok()?);
+            match ip {
+                IpAddr::V4(v4) => Some(CidrRule::V4 {
+                    net: u32::from(v4),
+                    mask: u32::MAX,
+                }),
+                IpAddr::V6(v6) => Some(CidrRule::V6 {
+                    net: u128::from(v6),
+                    mask: u128::MAX,
+                }),
+            }
+        }
+    }
+
+    fn matches(&self, ip: IpAddr) -> bool {
+        let ip = canonicalize_ip(ip);
+        match (self, ip) {
+            (CidrRule::V4 { net, mask }, IpAddr::V4(v4)) => (u32::from(v4) & mask) == *net,
+            (CidrRule::V6 { net, mask }, IpAddr::V6(v6)) => (u128::from(v6) & mask) == *net,
+            _ => false,
+        }
+    }
+}
+
+const PRIVATE_CIDRS: &[&str] = &[
+    "127.0.0.0/8",
+    "::1/128",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "100.64.0.0/10",
+    "169.254.0.0/16",
+    "fc00::/7",
+    "fe80::/10",
+];
+
+const CLOUDFLARE_CIDRS: &[&str] = &[
+    "173.245.48.0/20",
+    "103.21.244.0/22",
+    "103.22.200.0/22",
+    "103.31.4.0/22",
+    "141.101.64.0/18",
+    "108.162.192.0/18",
+    "190.93.240.0/20",
+    "188.114.96.0/20",
+    "197.234.240.0/22",
+    "198.41.128.0/17",
+    "162.158.0.0/15",
+    "104.16.0.0/13",
+    "104.24.0.0/14",
+    "172.64.0.0/13",
+    "131.0.72.0/22",
+    "2400:cb00::/32",
+    "2606:4700::/32",
+    "2803:f800::/32",
+    "2405:b500::/32",
+    "2405:8100::/32",
+    "2a06:98c0::/29",
+    "2c0f:f248::/32",
+];
+
+#[derive(Debug, Clone)]
+pub struct TrustedProxies {
+    rules: Vec<CidrRule>,
+}
+
+impl Default for TrustedProxies {
+    fn default() -> Self {
+        Self::parse_csv("private,cloudflare")
+    }
+}
+
+impl TrustedProxies {
+    pub fn parse_csv(csv: &str) -> Self {
+        let mut rules = Vec::new();
+        for raw in csv.split(',') {
+            let token = raw.trim();
+            if token.is_empty() {
+                continue;
+            }
+            if token.eq_ignore_ascii_case("private") || token.eq_ignore_ascii_case("local") {
+                for cidr in PRIVATE_CIDRS {
+                    if let Some(r) = CidrRule::from_cidr(cidr) {
+                        rules.push(r);
+                    }
+                }
+            } else if token.eq_ignore_ascii_case("cloudflare") || token.eq_ignore_ascii_case("cf") {
+                for cidr in CLOUDFLARE_CIDRS {
+                    if let Some(r) = CidrRule::from_cidr(cidr) {
+                        rules.push(r);
+                    }
+                }
+            } else if let Some(r) = CidrRule::from_cidr(token) {
+                rules.push(r);
+            }
+        }
+        Self { rules }
+    }
+
+    pub fn contains(&self, ip: &IpAddr) -> bool {
+        let canon = canonicalize_ip(*ip);
+        self.rules.iter().any(|r| r.matches(canon))
+    }
+
+    pub fn insert(&mut self, ip: IpAddr) {
+        let canon = canonicalize_ip(ip);
+        if let Some(r) = match canon {
+            IpAddr::V4(v4) => Some(CidrRule::V4 {
+                net: u32::from(v4),
+                mask: u32::MAX,
+            }),
+            IpAddr::V6(v6) => Some(CidrRule::V6 {
+                net: u128::from(v6),
+                mask: u128::MAX,
+            }),
+        } {
+            self.rules.push(r);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+}
+
+pub fn canonicalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub listen_addr: String,
@@ -28,10 +199,18 @@ pub struct ServerConfig {
     pub hash_salt: String,
     pub salt_mode: SaltMode,
     pub timezone: Tz,
-    pub trust_proxy_ips: HashSet<IpAddr>,
+    pub trust_proxy_ips: TrustedProxies,
     pub trust_edge_headers: bool,
     pub geoip_fallback: GeoIpFallback,
     pub geoip_mmdb: Option<PathBuf>,
+    pub geoip_auto_update: bool,
+    pub geoip_update_hours: u64,
+    pub geoip_mmdb_url: Option<String>,
+    pub maxmind_license_key: Option<String>,
+    pub maxmind_edition_id: String,
+    pub geoip_tor_list: bool,
+    pub geoip_tor_url: Option<String>,
+    pub ignore_private_ips: bool,
     pub rate_limit_per_min: u32,
     pub rate_limit_burst: u32,
     pub dedup_secs: u64,
@@ -52,19 +231,24 @@ pub struct ServerConfig {
 
 impl Default for ServerConfig {
     fn default() -> Self {
-        let mut trust_proxy_ips = HashSet::new();
-        trust_proxy_ips.insert("127.0.0.1".parse().unwrap());
-        trust_proxy_ips.insert("::1".parse().unwrap());
         Self {
             listen_addr: "127.0.0.1:8096".to_string(),
             db_path: PathBuf::from("./data/falcon-reach.sqlite"),
             hash_salt: String::new(),
             salt_mode: SaltMode::Static,
             timezone: chrono_tz::UTC,
-            trust_proxy_ips,
+            trust_proxy_ips: TrustedProxies::default(),
             trust_edge_headers: true,
-            geoip_fallback: GeoIpFallback::Auto,
+            geoip_fallback: GeoIpFallback::Mmdb,
             geoip_mmdb: None,
+            geoip_auto_update: true,
+            geoip_update_hours: 168,
+            geoip_mmdb_url: None,
+            maxmind_license_key: None,
+            maxmind_edition_id: "GeoLite2-City".to_string(),
+            geoip_tor_list: true,
+            geoip_tor_url: None,
+            ignore_private_ips: true,
             rate_limit_per_min: 60,
             rate_limit_burst: 20,
             dedup_secs: 0,
@@ -112,14 +296,8 @@ impl ServerConfig {
             }
         }
         if let Ok(v) = std::env::var("FALCON_REACH_TRUST_PROXY_IPS") {
-            for part in v.split(',') {
-                let p = part.trim();
-                if p.is_empty() {
-                    continue;
-                }
-                if let Ok(ip) = p.parse::<IpAddr>() {
-                    cfg.trust_proxy_ips.insert(ip);
-                }
+            if !v.trim().is_empty() {
+                cfg.trust_proxy_ips = TrustedProxies::parse_csv(&v);
             }
         }
         if let Ok(v) = std::env::var("FALCON_REACH_TRUST_EDGE_HEADERS") {
@@ -131,13 +309,47 @@ impl ServerConfig {
                 "mmdb" => GeoIpFallback::Mmdb,
                 "ip-api" | "ipapi" => GeoIpFallback::IpApi,
                 "none" | "off" | "false" => GeoIpFallback::None,
-                _ => GeoIpFallback::Auto,
+                _ => GeoIpFallback::Mmdb,
             };
         }
         if let Ok(v) = std::env::var("FALCON_REACH_GEOIP_MMDB") {
             if !v.trim().is_empty() {
                 cfg.geoip_mmdb = Some(PathBuf::from(v.trim()));
             }
+        }
+        if let Ok(v) = std::env::var("FALCON_REACH_GEOIP_AUTO_UPDATE") {
+            cfg.geoip_auto_update = parse_bool(&v, true);
+        }
+        if let Ok(v) = std::env::var("FALCON_REACH_GEOIP_UPDATE_HOURS") {
+            if let Ok(n) = v.trim().parse::<u64>() {
+                cfg.geoip_update_hours = n.clamp(1, 24 * 60);
+            }
+        }
+        if let Ok(v) = std::env::var("FALCON_REACH_GEOIP_MMDB_URL") {
+            if !v.trim().is_empty() {
+                cfg.geoip_mmdb_url = Some(v.trim().to_string());
+            }
+        }
+        if let Ok(v) = std::env::var("FALCON_REACH_MAXMIND_LICENSE_KEY") {
+            if !v.trim().is_empty() {
+                cfg.maxmind_license_key = Some(v.trim().to_string());
+            }
+        }
+        if let Ok(v) = std::env::var("FALCON_REACH_MAXMIND_EDITION_ID") {
+            if !v.trim().is_empty() {
+                cfg.maxmind_edition_id = v.trim().to_string();
+            }
+        }
+        if let Ok(v) = std::env::var("FALCON_REACH_GEOIP_TOR_LIST") {
+            cfg.geoip_tor_list = parse_bool(&v, true);
+        }
+        if let Ok(v) = std::env::var("FALCON_REACH_GEOIP_TOR_URL") {
+            if !v.trim().is_empty() {
+                cfg.geoip_tor_url = Some(v.trim().to_string());
+            }
+        }
+        if let Ok(v) = std::env::var("FALCON_REACH_IGNORE_PRIVATE_IPS") {
+            cfg.ignore_private_ips = parse_bool(&v, true);
         }
         if let Ok(v) = std::env::var("FALCON_REACH_RATE_LIMIT_PER_MIN") {
             if let Ok(n) = v.trim().parse::<u32>() {

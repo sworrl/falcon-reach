@@ -13,8 +13,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -23,7 +25,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/oschwald/maxminddb-golang"
 	_ "modernc.org/sqlite"
 )
 
@@ -39,11 +40,19 @@ type Config struct {
 	HashSalt         string
 	SaltMode         string // "static" | "daily"
 	Timezone         string
-	TrustProxyIPs    []string
-	TrustEdgeHeaders bool
-	GeoIPFallback    string // "auto" | "mmdb" | "ip-api" | "none"
-	GeoIPMMDB        string
-	RateLimitPerMin  int
+	TrustProxyIPs     []string
+	TrustEdgeHeaders  bool
+	GeoIPFallback     string // "mmdb" | "auto" | "ip-api" | "none"
+	GeoIPMMDB         string
+	GeoIPAutoUpdate   bool
+	GeoIPUpdateHours  int
+	GeoIPMMDBURL      string
+	MaxMindLicenseKey string
+	MaxMindEditionID  string
+	GeoIPTorList      bool
+	GeoIPTorURL       string
+	IgnorePrivateIPs  bool
+	RateLimitPerMin   int
 	RateLimitBurst   int
 	DedupSecs        int
 	CacheTTLSecs     int
@@ -67,9 +76,14 @@ func DefaultConfig() Config {
 		DBPath:           "./data/falcon-reach.sqlite",
 		SaltMode:         "static",
 		Timezone:         "UTC",
-		TrustProxyIPs:    []string{"127.0.0.1", "::1"},
+		TrustProxyIPs:    []string{"private", "cloudflare"},
 		TrustEdgeHeaders: true,
-		GeoIPFallback:    "auto",
+		GeoIPFallback:    "mmdb",
+		GeoIPAutoUpdate:  true,
+		GeoIPUpdateHours: 168,
+		MaxMindEditionID: "GeoLite2-City",
+		GeoIPTorList:     true,
+		IgnorePrivateIPs: true,
 		RateLimitPerMin:  60,
 		RateLimitBurst:   20,
 		DedupSecs:        0,
@@ -96,11 +110,15 @@ func ConfigFromEnv() (Config, error) {
 		cfg.Timezone = v
 	}
 	if v := strings.TrimSpace(os.Getenv("FALCON_REACH_TRUST_PROXY_IPS")); v != "" {
+		var list []string
 		for _, p := range strings.Split(v, ",") {
 			p = strings.TrimSpace(p)
 			if p != "" {
-				cfg.TrustProxyIPs = append(cfg.TrustProxyIPs, p)
+				list = append(list, p)
 			}
+		}
+		if len(list) > 0 {
+			cfg.TrustProxyIPs = list
 		}
 	}
 	if v := strings.TrimSpace(os.Getenv("FALCON_REACH_TRUST_EDGE_HEADERS")); v != "" {
@@ -120,6 +138,32 @@ func ConfigFromEnv() (Config, error) {
 	}
 	if v := strings.TrimSpace(os.Getenv("FALCON_REACH_GEOIP_MMDB")); v != "" {
 		cfg.GeoIPMMDB = v
+	}
+	if v := strings.TrimSpace(os.Getenv("FALCON_REACH_GEOIP_AUTO_UPDATE")); v != "" {
+		cfg.GeoIPAutoUpdate = parseBool(v, true)
+	}
+	if v := strings.TrimSpace(os.Getenv("FALCON_REACH_GEOIP_UPDATE_HOURS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= 24*60 {
+			cfg.GeoIPUpdateHours = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("FALCON_REACH_GEOIP_MMDB_URL")); v != "" {
+		cfg.GeoIPMMDBURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("FALCON_REACH_MAXMIND_LICENSE_KEY")); v != "" {
+		cfg.MaxMindLicenseKey = v
+	}
+	if v := strings.TrimSpace(os.Getenv("FALCON_REACH_MAXMIND_EDITION_ID")); v != "" {
+		cfg.MaxMindEditionID = v
+	}
+	if v := strings.TrimSpace(os.Getenv("FALCON_REACH_GEOIP_TOR_LIST")); v != "" {
+		cfg.GeoIPTorList = parseBool(v, true)
+	}
+	if v := strings.TrimSpace(os.Getenv("FALCON_REACH_GEOIP_TOR_URL")); v != "" {
+		cfg.GeoIPTorURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("FALCON_REACH_IGNORE_PRIVATE_IPS")); v != "" {
+		cfg.IgnorePrivateIPs = parseBool(v, true)
 	}
 	if v := strings.TrimSpace(os.Getenv("FALCON_REACH_RATE_LIMIT_PER_MIN")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
@@ -254,11 +298,13 @@ type rateBucket struct {
 }
 
 type geoCacheItem struct {
-	hit       bool
-	country   string
-	region    string
-	city      string
-	fetchedAt time.Time
+	hit        bool
+	country    string
+	region     string
+	city       string
+	source     string
+	fetchedAt  time.Time
+	generation uint64
 }
 
 type ledgerCacheItem struct {
@@ -286,9 +332,9 @@ type Server struct {
 	cfg            Config
 	loc            *time.Location
 	db             *sql.DB
-	mmdb           *maxminddb.Reader
+	geoip          *GeoIpDbManager
 	salt           string
-	trustedProxies map[string]bool
+	trustedProxies TrustedProxies
 	httpClient     *http.Client
 	updater        *RuntimeUpdater
 
@@ -309,11 +355,12 @@ type Server struct {
 	cacheMu sync.RWMutex
 	cache   map[string]ledgerCacheItem
 
-	visitsRecorded    atomic.Uint64
-	visitsSkippedBot  atomic.Uint64
-	visitsDeduped     atomic.Uint64
-	visitsRateLimited atomic.Uint64
-	visitorQueries    atomic.Uint64
+	visitsRecorded         atomic.Uint64
+	visitsSkippedBot       atomic.Uint64
+	visitsSkippedPrivateIP atomic.Uint64
+	visitsDeduped          atomic.Uint64
+	visitsRateLimited      atomic.Uint64
+	visitorQueries         atomic.Uint64
 }
 
 func NewServer(cfg Config) (*Server, error) {
@@ -324,7 +371,7 @@ func NewServer(cfg Config) (*Server, error) {
 		cfg.RateLimitBurst = 20
 	}
 	if cfg.GeoIPFallback == "" {
-		cfg.GeoIPFallback = "auto"
+		cfg.GeoIPFallback = "mmdb"
 	}
 	tzName := cfg.Timezone
 	if tzName == "" {
@@ -340,28 +387,34 @@ func NewServer(cfg Config) (*Server, error) {
 		}
 	}
 
-	var mmdbReader *maxminddb.Reader
-	if cfg.GeoIPMMDB != "" {
-		r, err := maxminddb.Open(cfg.GeoIPMMDB)
-		if err != nil {
-			return nil, fmt.Errorf("open MMDB %s: %w", cfg.GeoIPMMDB, err)
-		}
-		mmdbReader = r
+	runtimeDir := strings.TrimSpace(cfg.RuntimeDir)
+	if runtimeDir == "" {
+		runtimeDir = filepath.Join(filepath.Dir(cfg.DBPath), "runtime")
+	}
+
+	geoipMgr, err := NewGeoIpDbManager(GeoIpDbConfig{
+		DataDir:           filepath.Join(runtimeDir, "geoip"),
+		ExplicitMMDB:      cfg.GeoIPMMDB,
+		AutoUpdate:        cfg.GeoIPAutoUpdate,
+		UpdateHours:       cfg.GeoIPUpdateHours,
+		MMDBURL:           cfg.GeoIPMMDBURL,
+		MaxMindLicenseKey: cfg.MaxMindLicenseKey,
+		MaxMindEditionID:  cfg.MaxMindEditionID,
+		TorListEnabled:    cfg.GeoIPTorList,
+		TorListURL:        cfg.GeoIPTorURL,
+		FallbackMode:      cfg.GeoIPFallback,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("init geoip manager: %w", err)
 	}
 
 	salt, err := resolveOrCreateSalt(cfg.DBPath, cfg.HashSalt)
 	if err != nil {
-		if mmdbReader != nil {
-			_ = mmdbReader.Close()
-		}
 		return nil, err
 	}
 
 	db, err := sql.Open("sqlite", cfg.DBPath)
 	if err != nil {
-		if mmdbReader != nil {
-			_ = mmdbReader.Close()
-		}
 		return nil, fmt.Errorf("open sqlite %s: %w", cfg.DBPath, err)
 	}
 	db.SetMaxOpenConns(1)
@@ -374,9 +427,6 @@ func NewServer(cfg Config) (*Server, error) {
 	for _, p := range pragmas {
 		if _, err := db.Exec(p); err != nil {
 			_ = db.Close()
-			if mmdbReader != nil {
-				_ = mmdbReader.Close()
-			}
 			return nil, fmt.Errorf("%s: %w", p, err)
 		}
 	}
@@ -394,28 +444,20 @@ CREATE TABLE IF NOT EXISTS visits(
 CREATE INDEX IF NOT EXISTS iv_site_ts ON visits(site, ts);
 CREATE INDEX IF NOT EXISTS iv_site_day ON visits(site, day);
 CREATE INDEX IF NOT EXISTS iv_site_country ON visits(site, country);
-CREATE INDEX IF NOT EXISTS iv_ts ON visits(ts);`
+CREATE INDEX IF NOT EXISTS iv_ts ON visits(ts);
+CREATE INDEX IF NOT EXISTS iv_uid ON visits(uid);`
 
 	if _, err := db.Exec(schema); err != nil {
 		_ = db.Close()
-		if mmdbReader != nil {
-			_ = mmdbReader.Close()
-		}
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
 
-	trusted := map[string]bool{"127.0.0.1": true, "::1": true}
-	for _, ip := range cfg.TrustProxyIPs {
-		ip = strings.TrimSpace(ip)
-		if ip != "" {
-			trusted[ip] = true
-		}
+	proxyEntries := cfg.TrustProxyIPs
+	if len(proxyEntries) == 0 {
+		proxyEntries = []string{"private", "cloudflare"}
 	}
+	trusted := ParseTrustedProxies(proxyEntries)
 
-	runtimeDir := strings.TrimSpace(cfg.RuntimeDir)
-	if runtimeDir == "" {
-		runtimeDir = filepath.Join(filepath.Dir(cfg.DBPath), "runtime")
-	}
 	updater, err := NewRuntimeUpdater(UpdaterConfig{
 		DataDir:          runtimeDir,
 		Repo:             cfg.Repo,
@@ -428,9 +470,6 @@ CREATE INDEX IF NOT EXISTS iv_ts ON visits(ts);`
 	})
 	if err != nil {
 		_ = db.Close()
-		if mmdbReader != nil {
-			_ = mmdbReader.Close()
-		}
 		return nil, fmt.Errorf("init runtime updater: %w", err)
 	}
 
@@ -438,7 +477,7 @@ CREATE INDEX IF NOT EXISTS iv_ts ON visits(ts);`
 		cfg:            cfg,
 		loc:            loc,
 		db:             db,
-		mmdb:           mmdbReader,
+		geoip:          geoipMgr,
 		salt:           salt,
 		trustedProxies: trusted,
 		httpClient:     &http.Client{Timeout: 2 * time.Second},
@@ -453,21 +492,19 @@ CREATE INDEX IF NOT EXISTS iv_ts ON visits(ts);`
 	}, nil
 }
 
+func (s *Server) GeoIP() *GeoIpDbManager {
+	return s.geoip
+}
+
 func (s *Server) Updater() *RuntimeUpdater {
 	return s.updater
 }
 
 func (s *Server) Close() error {
-	var err error
-	if s.mmdb != nil {
-		err = s.mmdb.Close()
-	}
 	if s.db != nil {
-		if dErr := s.db.Close(); dErr != nil && err == nil {
-			err = dErr
-		}
+		return s.db.Close()
 	}
-	return err
+	return nil
 }
 
 func (s *Server) RegisterRoutes(mux *http.ServeMux) {
@@ -479,6 +516,12 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/export", s.handleExport)
 	mux.HandleFunc("/api/import", s.handleImport)
 	mux.HandleFunc("/metrics", s.handleMetrics)
+	if s.cfg.AdminToken != "" {
+		mux.HandleFunc("/api/falcon-reach/geoip/status", s.handleAdminGeoIPStatus)
+		mux.HandleFunc("/api/falcon-reach/geoip/update", s.handleAdminGeoIPUpdate)
+		mux.HandleFunc("/api/falcon-reach/geoip/lookup", s.handleAdminGeoIPLookup)
+		mux.HandleFunc("/api/falcon-reach/backfill-unknowns", s.handleAdminBackfillUnknowns)
+	}
 	if s.updater != nil {
 		s.updater.RegisterRoutes(mux, s.cfg.AdminToken)
 	}
@@ -573,7 +616,24 @@ func (s *Server) recordVisitFromRequest(r *http.Request, site string) (int, map[
 		return http.StatusOK, map[string]any{"ok": true, "ignored": "bot_or_prefetch"}
 	}
 
-	ip := s.extractClientIP(r)
+	ip, peerTrusted, hadFwd := s.extractClientIPDetailed(r)
+	country, region, city := "??", "", ""
+	if s.cfg.TrustEdgeHeaders {
+		country, region, city = extractEdgeGeo(r)
+	}
+
+	if s.cfg.IgnorePrivateIPs && country == "??" {
+		if parsed := net.ParseIP(ip); IsPrivateOrLocalIP(parsed) {
+			s.visitsSkippedPrivateIP.Add(1)
+			if !peerTrusted && hadFwd {
+				s.geoip.RecordResolution(srcUntrustedProxy)
+			} else {
+				s.geoip.RecordResolution(srcPrivateIP)
+			}
+			return http.StatusOK, map[string]any{"ok": true, "ignored": "private_ip"}
+		}
+	}
+
 	if !s.allowRate(ip) {
 		s.visitsRateLimited.Add(1)
 		return http.StatusTooManyRequests, map[string]any{"ok": false, "error": "rate_limited"}
@@ -592,11 +652,14 @@ func (s *Server) recordVisitFromRequest(r *http.Request, site string) (int, map[
 		return http.StatusOK, map[string]any{"ok": true, "deduped": true}
 	}
 
-	country, region, city := "??", "", ""
-	if s.cfg.TrustEdgeHeaders {
-		country, region, city = extractEdgeGeo(r)
+	country, region, city, source := s.resolveWithSource(r.Context(), ip, country, region, city, peerTrusted, hadFwd)
+	if country == "??" {
+		if cc, reg, ct, ok := s.lookupKnownGeoByUID(r.Context(), uid); ok {
+			country, region, city = cc, reg, ct
+			source = srcUidReuse
+		}
 	}
-	country, region, city = s.resolveMissingGeo(r.Context(), ip, country, region, city)
+	s.geoip.RecordResolution(source)
 
 	if err := s.InsertVisit(r.Context(), VisitRecord{
 		TS:      now,
@@ -631,62 +694,73 @@ func mergeGeo(country, region, city, c2, r2, ct2 string) (string, string, string
 	return country, region, city
 }
 
-func (s *Server) resolveMissingGeo(ctx context.Context, ip, country, region, city string) (string, string, string) {
-	if isSpecialNetworkCode(country) || !needsGeoLookup(country, region) {
-		return country, region, city
-	}
-	parsed := net.ParseIP(ip)
-	if !IsPublicIP(parsed) {
-		return country, region, city
+func (s *Server) resolveWithSource(ctx context.Context, ip, country, region, city string, peerTrusted, hadFwd bool) (string, string, string, string) {
+	edgeHadCountry := country != "??"
+	if isSpecialNetworkCode(country) {
+		return country, region, city, srcEdge
 	}
 
-	if c2, r2, ct2, ok := s.lookupMMDB(parsed); ok {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		if !peerTrusted && hadFwd {
+			return country, region, city, srcUntrustedProxy
+		}
+		return country, region, city, srcLookupMiss
+	}
+	canonAddr := addr.Unmap()
+	parsedNetIP := net.IP(canonAddr.AsSlice())
+
+	if !edgeHadCountry && s.geoip.IsTorExit(canonAddr) {
+		return "T1", "", "", srcTorList
+	}
+
+	if !needsGeoLookup(country, region) {
+		return country, region, city, srcEdge
+	}
+
+	if !IsPublicIP(parsedNetIP) {
+		if edgeHadCountry {
+			return country, region, city, srcEdge
+		}
+		if IsPrivateOrLocalIP(parsedNetIP) {
+			if !peerTrusted && hadFwd {
+				return country, region, city, srcUntrustedProxy
+			}
+			return country, region, city, srcPrivateIP
+		}
+		return country, region, city, srcLookupMiss
+	}
+
+	source := srcLookupMiss
+	if edgeHadCountry {
+		source = srcEdge
+	}
+
+	if c2, r2, ct2, ok := s.geoip.LookupMMDB(canonAddr); ok {
+		beforeCC := country
 		country, region, city = mergeGeo(country, region, city, c2, r2, ct2)
+		if beforeCC == "??" && country != "??" {
+			source = srcMMDB
+		}
 	}
 	if !needsGeoLookup(country, region) {
-		return country, region, city
+		return country, region, city, source
 	}
 
 	mode := strings.ToLower(strings.TrimSpace(s.cfg.GeoIPFallback))
 	if mode == "auto" || mode == "ip-api" {
-		if c2, r2, ct2, ok := s.lookupIPAPI(ctx, ip); ok {
+		c2, r2, ct2, extSrc, ok := s.lookupExternalChain(ctx, canonAddr.String())
+		if ok {
+			beforeCC := country
 			country, region, city = mergeGeo(country, region, city, c2, r2, ct2)
+			if beforeCC == "??" && country != "??" {
+				source = extSrc
+			}
+		} else if country == "??" && extSrc != "" {
+			source = extSrc
 		}
 	}
-	return country, region, city
-}
-
-func (s *Server) lookupMMDB(ip net.IP) (string, string, string, bool) {
-	if s.mmdb == nil || ip == nil {
-		return "", "", "", false
-	}
-	var rec mmdbRecord
-	if err := s.mmdb.Lookup(ip, &rec); err != nil {
-		return "", "", "", false
-	}
-	rawCC := rec.Country.ISOCode
-	if rawCC == "" {
-		rawCC = rec.RegisteredCountry.ISOCode
-	}
-	country := normalizeCountry(rawCC)
-	if country == "??" {
-		return "", "", "", false
-	}
-	rawReg := ""
-	if len(rec.Subdivisions) > 0 {
-		rawReg = rec.Subdivisions[0].ISOCode
-		if rawReg == "" {
-			rawReg = rec.Subdivisions[0].Names["en"]
-		}
-	}
-	region := ""
-	if country == "US" {
-		region = NormalizeUSState(rawReg)
-	} else if !isSpecialNetworkCode(country) {
-		region = strings.ToUpper(truncateRunes(strings.TrimSpace(rawReg), 16))
-	}
-	city := truncateRunes(strings.TrimSpace(rec.City.Names["en"]), 60)
-	return country, region, city, true
+	return country, region, city, source
 }
 
 func (s *Server) InsertVisit(ctx context.Context, rec VisitRecord) error {
@@ -1082,6 +1156,7 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	d := s.geoip.Diagnostics()
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = fmt.Fprintf(w,
@@ -1089,18 +1164,229 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 			"falcon_reach_visits_recorded_total %d\n"+
 			"# TYPE falcon_reach_visits_skipped_bot_total counter\n"+
 			"falcon_reach_visits_skipped_bot_total %d\n"+
+			"# TYPE falcon_reach_visits_skipped_private_ip_total counter\n"+
+			"falcon_reach_visits_skipped_private_ip_total %d\n"+
 			"# TYPE falcon_reach_visits_deduped_total counter\n"+
 			"falcon_reach_visits_deduped_total %d\n"+
 			"# TYPE falcon_reach_visits_rate_limited_total counter\n"+
 			"falcon_reach_visits_rate_limited_total %d\n"+
 			"# TYPE falcon_reach_visitor_queries_total counter\n"+
-			"falcon_reach_visitor_queries_total %d\n",
+			"falcon_reach_visitor_queries_total %d\n"+
+			"# TYPE falcon_reach_geo_resolved_total counter\n"+
+			"falcon_reach_geo_resolved_total{source=\"edge\"} %d\n"+
+			"falcon_reach_geo_resolved_total{source=\"mmdb\"} %d\n"+
+			"falcon_reach_geo_resolved_total{source=\"tor_list\"} %d\n"+
+			"falcon_reach_geo_resolved_total{source=\"ipapi\"} %d\n"+
+			"falcon_reach_geo_resolved_total{source=\"secondary\"} %d\n"+
+			"falcon_reach_geo_resolved_total{source=\"uid_reuse\"} %d\n"+
+			"# TYPE falcon_reach_geo_unknown_total counter\n"+
+			"falcon_reach_geo_unknown_total{reason=\"private_ip\"} %d\n"+
+			"falcon_reach_geo_unknown_total{reason=\"untrusted_proxy\"} %d\n"+
+			"falcon_reach_geo_unknown_total{reason=\"rate_limited\"} %d\n"+
+			"falcon_reach_geo_unknown_total{reason=\"lookup_miss\"} %d\n",
 		s.visitsRecorded.Load(),
 		s.visitsSkippedBot.Load(),
+		s.visitsSkippedPrivateIP.Load(),
 		s.visitsDeduped.Load(),
 		s.visitsRateLimited.Load(),
 		s.visitorQueries.Load(),
+		d.ResolvedEdge,
+		d.ResolvedMMDB,
+		d.ResolvedTorList,
+		d.ResolvedIpApi,
+		d.ResolvedSecondary,
+		d.ResolvedUidReuse,
+		d.UnknownPrivateIP,
+		d.UnknownUntrustedProxy,
+		d.UnknownRateLimited,
+		d.UnknownLookupMiss,
 	)
+}
+
+func (s *Server) lookupKnownGeoByUID(ctx context.Context, uid string) (string, string, string, bool) {
+	var cc, reg, city string
+	err := s.db.QueryRowContext(
+		ctx,
+		`SELECT country, region, city FROM visits WHERE uid = ? AND country != '??' ORDER BY ts DESC LIMIT 1`,
+		uid,
+	).Scan(&cc, &reg, &city)
+	if err != nil {
+		return "", "", "", false
+	}
+	return cc, reg, city, true
+}
+
+type BackfillReport struct {
+	Backfilled        int64 `json:"backfilled"`
+	Pruned            int64 `json:"pruned"`
+	RemainingUnknowns int64 `json:"remainingUnknowns"`
+}
+
+func (s *Server) BackfillUnknowns(ctx context.Context, siteFilter string, pruneRemaining bool) (BackfillReport, error) {
+	siteKey := normalizeSite(siteFilter)
+	if strings.TrimSpace(siteFilter) == "" {
+		siteKey = "all"
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return BackfillReport{}, err
+	}
+	var res sql.Result
+	if siteKey == "all" {
+		res, err = tx.ExecContext(ctx, `
+			UPDATE visits AS v
+			SET country = (SELECT k.country FROM visits k WHERE k.uid = v.uid AND k.country != '??' ORDER BY k.ts DESC LIMIT 1),
+			    region = COALESCE((SELECT k.region FROM visits k WHERE k.uid = v.uid AND k.country != '??' ORDER BY k.ts DESC LIMIT 1), ''),
+			    city = COALESCE((SELECT k.city FROM visits k WHERE k.uid = v.uid AND k.country != '??' ORDER BY k.ts DESC LIMIT 1), '')
+			WHERE v.country = '??'
+			  AND EXISTS (SELECT 1 FROM visits k WHERE k.uid = v.uid AND k.country != '??')`)
+	} else {
+		res, err = tx.ExecContext(ctx, `
+			UPDATE visits AS v
+			SET country = (SELECT k.country FROM visits k WHERE k.uid = v.uid AND k.country != '??' ORDER BY k.ts DESC LIMIT 1),
+			    region = COALESCE((SELECT k.region FROM visits k WHERE k.uid = v.uid AND k.country != '??' ORDER BY k.ts DESC LIMIT 1), ''),
+			    city = COALESCE((SELECT k.city FROM visits k WHERE k.uid = v.uid AND k.country != '??' ORDER BY k.ts DESC LIMIT 1), '')
+			WHERE v.site = ? AND v.country = '??'
+			  AND EXISTS (SELECT 1 FROM visits k WHERE k.uid = v.uid AND k.country != '??')`, siteKey)
+	}
+	if err != nil {
+		_ = tx.Rollback()
+		return BackfillReport{}, err
+	}
+	backfilled, _ := res.RowsAffected()
+
+	var pruned int64
+	if pruneRemaining {
+		var pRes sql.Result
+		if siteKey == "all" {
+			pRes, err = tx.ExecContext(ctx, `DELETE FROM visits WHERE country = '??'`)
+		} else {
+			pRes, err = tx.ExecContext(ctx, `DELETE FROM visits WHERE site = ? AND country = '??'`, siteKey)
+		}
+		if err != nil {
+			_ = tx.Rollback()
+			return BackfillReport{}, err
+		}
+		pruned, _ = pRes.RowsAffected()
+	}
+
+	var remaining int64
+	if siteKey == "all" {
+		err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM visits WHERE country = '??'`).Scan(&remaining)
+	} else {
+		err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM visits WHERE site = ? AND country = '??'`, siteKey).Scan(&remaining)
+	}
+	if err != nil {
+		_ = tx.Rollback()
+		return BackfillReport{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return BackfillReport{}, err
+	}
+
+	s.cacheMu.Lock()
+	clear(s.cache)
+	s.cacheMu.Unlock()
+	return BackfillReport{
+		Backfilled:        backfilled,
+		Pruned:            pruned,
+		RemainingUnknowns: remaining,
+	}, nil
+}
+
+func (s *Server) handleAdminGeoIPStatus(w http.ResponseWriter, r *http.Request) {
+	if !s.isAdminAuthorized(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"geoip":       s.geoip.Status(),
+		"diagnostics": s.geoip.Diagnostics(),
+	})
+}
+
+func (s *Server) handleAdminGeoIPUpdate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+	if !s.isAdminAuthorized(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+		return
+	}
+	st, err := s.geoip.UpdateNow(r.Context(), true)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error(), "geoip": st})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "geoip": st})
+}
+
+func (s *Server) handleAdminGeoIPLookup(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+	if !s.isAdminAuthorized(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+		return
+	}
+	var body struct {
+		IP string `json:"ip"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON"})
+		return
+	}
+	addr, ok := CanonicalizeIPStr(body.IP)
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid IP address"})
+		return
+	}
+	canonStr := addr.String()
+	parsedNetIP := net.IP(addr.AsSlice())
+	cc, reg, city, source := s.resolveWithSource(r.Context(), canonStr, "??", "", "", true, false)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"ip":        canonStr,
+		"isPublic":  IsPublicIP(parsedNetIP),
+		"isPrivate": IsPrivateOrLocalIP(parsedNetIP),
+		"isTor":     s.geoip.IsTorExit(addr),
+		"country":   cc,
+		"region":    reg,
+		"city":      city,
+		"source":    source,
+	})
+}
+
+func (s *Server) handleAdminBackfillUnknowns(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+	if !s.isAdminAuthorized(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+		return
+	}
+	var body struct {
+		Site           string `json:"site"`
+		PruneRemaining bool   `json:"pruneRemaining"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body)
+	}
+	rep, err := s.BackfillUnknowns(r.Context(), body.Site, body.PruneRemaining)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                true,
+		"backfilled":        rep.Backfilled,
+		"pruned":            rep.Pruned,
+		"remainingUnknowns": rep.RemainingUnknowns,
+	})
 }
 
 func (s *Server) isAdminAuthorized(r *http.Request) bool {
@@ -1116,30 +1402,97 @@ func (s *Server) isAdminAuthorized(r *http.Request) bool {
 		subtle.ConstantTimeCompare([]byte(provided), []byte(s.cfg.AdminToken)) == 1
 }
 
-func (s *Server) extractClientIP(r *http.Request) string {
-	remote := r.RemoteAddr
+func (s *Server) pickBestClientIP(candidates []netip.Addr) (netip.Addr, bool) {
+	for i := len(candidates) - 1; i >= 0; i-- {
+		ip := candidates[i].Unmap()
+		if !s.trustedProxies.Contains(ip) && IsPublicIP(net.IP(ip.AsSlice())) {
+			return ip, true
+		}
+	}
+	for i := len(candidates) - 1; i >= 0; i-- {
+		ip := candidates[i].Unmap()
+		if !s.trustedProxies.Contains(ip) {
+			return ip, true
+		}
+	}
+	for _, c := range candidates {
+		ip := c.Unmap()
+		if IsPublicIP(net.IP(ip.AsSlice())) {
+			return ip, true
+		}
+	}
+	if len(candidates) > 0 {
+		return candidates[0].Unmap(), true
+	}
+	return netip.Addr{}, false
+}
+
+func (s *Server) parseForwardedHeader(raw string) (netip.Addr, bool) {
+	var candidates []netip.Addr
+	for _, entry := range strings.Split(raw, ",") {
+		for _, part := range strings.Split(entry, ";") {
+			kv := strings.TrimSpace(part)
+			if len(kv) > 4 && strings.EqualFold(kv[:4], "for=") {
+				if addr, ok := CanonicalizeIPStr(kv[4:]); ok {
+					candidates = append(candidates, addr)
+				}
+			}
+		}
+	}
+	return s.pickBestClientIP(candidates)
+}
+
+func (s *Server) extractClientIPDetailed(r *http.Request) (ip string, peerTrusted, hadFwd bool) {
+	remote := strings.TrimSpace(r.RemoteAddr)
 	if host, _, err := net.SplitHostPort(remote); err == nil {
 		remote = host
 	}
-	if remote == "" || s.trustedProxies[remote] {
-		for _, hdr := range []string{"CF-Connecting-IP", "X-Real-IP"} {
+	peerAddr, peerValid := CanonicalizeIPStr(remote)
+	peerTrusted = !peerValid || s.trustedProxies.Contains(peerAddr)
+	for _, h := range []string{
+		"CF-Connecting-IP", "True-Client-IP", "Fastly-Client-IP", "Fly-Client-IP",
+		"X-Real-IP", "X-Forwarded-For", "Forwarded",
+	} {
+		if strings.TrimSpace(r.Header.Get(h)) != "" {
+			hadFwd = true
+			break
+		}
+	}
+
+	if peerTrusted {
+		for _, hdr := range []string{"CF-Connecting-IP", "True-Client-IP", "Fastly-Client-IP", "Fly-Client-IP", "X-Real-IP"} {
 			if v := strings.TrimSpace(r.Header.Get(hdr)); v != "" {
-				if ip := net.ParseIP(v); ip != nil {
-					return ip.String()
+				if addr, ok := CanonicalizeIPStr(v); ok {
+					return addr.String(), peerTrusted, hadFwd
 				}
 			}
 		}
 		if fwd := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); fwd != "" {
-			first := strings.TrimSpace(strings.SplitN(fwd, ",", 2)[0])
-			if ip := net.ParseIP(first); ip != nil {
-				return ip.String()
+			var list []netip.Addr
+			for _, tok := range strings.Split(fwd, ",") {
+				if addr, ok := CanonicalizeIPStr(tok); ok {
+					list = append(list, addr)
+				}
+			}
+			if chosen, ok := s.pickBestClientIP(list); ok {
+				return chosen.String(), peerTrusted, hadFwd
+			}
+		}
+		if fwdStd := strings.TrimSpace(r.Header.Get("Forwarded")); fwdStd != "" {
+			if chosen, ok := s.parseForwardedHeader(fwdStd); ok {
+				return chosen.String(), peerTrusted, hadFwd
 			}
 		}
 	}
-	if remote == "" {
-		return "unknown"
+	if peerValid {
+		return peerAddr.String(), peerTrusted, hadFwd
 	}
-	return remote
+	return "unknown", peerTrusted, hadFwd
+}
+
+func (s *Server) extractClientIP(r *http.Request) string {
+	ip, _, _ := s.extractClientIPDetailed(r)
+	return ip
 }
 
 func (s *Server) allowRate(key string) bool {
@@ -1220,76 +1573,187 @@ func (s *Server) takeIPAPIToken() bool {
 	return false
 }
 
-func (s *Server) lookupIPAPI(ctx context.Context, ipStr string) (string, string, string, bool) {
-	ip := net.ParseIP(ipStr)
-	if !IsPublicIP(ip) {
-		return "", "", "", false
-	}
-	s.geoMu.Lock()
-	if item, ok := s.geoCache[ipStr]; ok {
-		if item.hit && time.Since(item.fetchedAt) < 24*time.Hour {
-			s.geoMu.Unlock()
-			return item.country, item.region, item.city, true
-		}
-		if !item.hit && time.Since(item.fetchedAt) < time.Hour {
-			s.geoMu.Unlock()
-			return "", "", "", false
-		}
-	}
-	s.geoMu.Unlock()
-
-	if !s.takeIPAPIToken() {
-		return "", "", "", false
-	}
-
+func (s *Server) fetchIPAPIProvider(ctx context.Context, ipStr string) (string, string, string, bool) {
 	c, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	req, _ := http.NewRequestWithContext(c, http.MethodGet, "http://ip-api.com/json/"+ipStr+"?fields=status,countryCode,region,regionName,city", nil)
 	resp, err := s.httpClient.Do(req)
-	okHit := false
-	country, region, city := "", "", ""
-	if err == nil {
-		defer resp.Body.Close()
-		if resp.StatusCode == http.StatusOK {
+	if err != nil {
+		return "", "", "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", "", "", false
+	}
+	var raw struct {
+		Status      string `json:"status"`
+		CountryCode string `json:"countryCode"`
+		Region      string `json:"region"`
+		RegionName  string `json:"regionName"`
+		City        string `json:"city"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&raw) != nil || raw.Status != "success" {
+		return "", "", "", false
+	}
+	country := normalizeCountry(raw.CountryCode)
+	if country == "??" {
+		return "", "", "", false
+	}
+	regRaw := strings.TrimSpace(raw.Region)
+	if regRaw == "" {
+		regRaw = strings.TrimSpace(raw.RegionName)
+	}
+	region := ""
+	if country == "US" {
+		region = NormalizeUSState(regRaw)
+	} else if !isSpecialNetworkCode(country) {
+		region = strings.ToUpper(truncateRunes(regRaw, 16))
+	}
+	city := truncateRunes(strings.TrimSpace(raw.City), 60)
+	return country, region, city, true
+}
+
+func (s *Server) fetchSecondaryGeoProviders(ctx context.Context, ipStr string) (string, string, string, bool) {
+	{
+		c, cancel := context.WithTimeout(ctx, 2*time.Second)
+		req, _ := http.NewRequestWithContext(c, http.MethodGet, "https://get.geojs.io/v1/ip/geo/"+ipStr+".json", nil)
+		resp, err := s.httpClient.Do(req)
+		if err == nil {
 			var raw struct {
-				Status      string `json:"status"`
-				CountryCode string `json:"countryCode"`
+				CountryCode string `json:"country_code"`
 				Region      string `json:"region"`
-				RegionName  string `json:"regionName"`
 				City        string `json:"city"`
 			}
-			if json.NewDecoder(resp.Body).Decode(&raw) == nil && raw.Status == "success" {
-				country = normalizeCountry(raw.CountryCode)
-				if country != "??" {
-					regRaw := strings.TrimSpace(raw.Region)
+			if resp.StatusCode == http.StatusOK && json.NewDecoder(resp.Body).Decode(&raw) == nil {
+				_ = resp.Body.Close()
+				cancel()
+				if cc := normalizeCountry(raw.CountryCode); cc != "??" {
+					reg := ""
+					if cc == "US" {
+						reg = NormalizeUSState(raw.Region)
+					} else if !isSpecialNetworkCode(cc) {
+						reg = strings.ToUpper(truncateRunes(strings.TrimSpace(raw.Region), 16))
+					}
+					return cc, reg, truncateRunes(strings.TrimSpace(raw.City), 60), true
+				}
+			} else {
+				_ = resp.Body.Close()
+			}
+		}
+		cancel()
+	}
+
+	{
+		c, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		req, _ := http.NewRequestWithContext(c, http.MethodGet, "https://ipwho.is/"+ipStr, nil)
+		resp, err := s.httpClient.Do(req)
+		if err == nil {
+			defer resp.Body.Close()
+			var raw struct {
+				Success     bool   `json:"success"`
+				CountryCode string `json:"country_code"`
+				RegionCode  string `json:"region_code"`
+				Region      string `json:"region"`
+				City        string `json:"city"`
+			}
+			if resp.StatusCode == http.StatusOK && json.NewDecoder(resp.Body).Decode(&raw) == nil && raw.Success {
+				if cc := normalizeCountry(raw.CountryCode); cc != "??" {
+					regRaw := strings.TrimSpace(raw.RegionCode)
 					if regRaw == "" {
-						regRaw = strings.TrimSpace(raw.RegionName)
+						regRaw = strings.TrimSpace(raw.Region)
 					}
-					if country == "US" {
-						region = NormalizeUSState(regRaw)
-					} else if !isSpecialNetworkCode(country) {
-						region = strings.ToUpper(truncateRunes(regRaw, 16))
+					reg := ""
+					if cc == "US" {
+						reg = NormalizeUSState(regRaw)
+					} else if !isSpecialNetworkCode(cc) {
+						reg = strings.ToUpper(truncateRunes(regRaw, 16))
 					}
-					city = truncateRunes(strings.TrimSpace(raw.City), 60)
-					okHit = true
+					return cc, reg, truncateRunes(strings.TrimSpace(raw.City), 60), true
 				}
 			}
 		}
+	}
+	return "", "", "", false
+}
+
+func (s *Server) lookupExternalChain(ctx context.Context, ipStr string) (string, string, string, string, bool) {
+	addr, ok := CanonicalizeIPStr(ipStr)
+	if !ok {
+		return "", "", "", srcLookupMiss, false
+	}
+	if !IsPublicIP(net.IP(addr.AsSlice())) {
+		return "", "", "", srcPrivateIP, false
+	}
+	canon := addr.String()
+	gen := s.geoip.Generation()
+
+	s.geoMu.Lock()
+	if item, ok := s.geoCache[canon]; ok && item.generation == gen {
+		if item.hit && time.Since(item.fetchedAt) < 24*time.Hour {
+			s.geoMu.Unlock()
+			return item.country, item.region, item.city, item.source, true
+		}
+		if !item.hit && time.Since(item.fetchedAt) < 5*time.Minute {
+			s.geoMu.Unlock()
+			return "", "", "", srcLookupMiss, false
+		}
+	}
+	s.geoMu.Unlock()
+
+	country, region, city, extSrc, okHit := "", "", "", "", false
+	rateLimited := false
+	if s.takeIPAPIToken() {
+		if c, r, ct, hit := s.fetchIPAPIProvider(ctx, canon); hit {
+			country, region, city, extSrc, okHit = c, r, ct, srcIpApi, true
+		}
+	} else {
+		rateLimited = true
+	}
+	if !okHit {
+		if c, r, ct, hit := s.fetchSecondaryGeoProviders(ctx, canon); hit {
+			country, region, city, extSrc, okHit = c, r, ct, srcSecondary, true
+		}
+	}
+
+	if okHit {
+		s.geoMu.Lock()
+		if len(s.geoCache) > 20_000 {
+			clear(s.geoCache)
+		}
+		s.geoCache[canon] = geoCacheItem{
+			hit:        true,
+			country:    country,
+			region:     region,
+			city:       city,
+			source:     extSrc,
+			fetchedAt:  time.Now(),
+			generation: gen,
+		}
+		s.geoMu.Unlock()
+		return country, region, city, extSrc, true
+	}
+
+	if rateLimited {
+		return "", "", "", srcRateLimited, false
 	}
 
 	s.geoMu.Lock()
 	if len(s.geoCache) > 20_000 {
 		clear(s.geoCache)
 	}
-	s.geoCache[ipStr] = geoCacheItem{
-		hit:       okHit,
-		country:   country,
-		region:    region,
-		city:      city,
-		fetchedAt: time.Now(),
+	s.geoCache[canon] = geoCacheItem{
+		hit:        false,
+		fetchedAt:  time.Now(),
+		generation: gen,
 	}
 	s.geoMu.Unlock()
-	return country, region, city, okHit
+	return "", "", "", srcLookupMiss, false
+}
+
+func (s *Server) lookupIPAPI(ctx context.Context, ipStr string) (string, string, string, bool) {
+	c, r, ct, _, ok := s.lookupExternalChain(ctx, ipStr)
+	return c, r, ct, ok
 }
 
 func HashVisitorUID(salt, ip string) string {
@@ -1440,6 +1904,14 @@ func isBotOrPrefetch(r *http.Request) bool {
 		"googlebot", "bingbot", "slurp", "duckduckbot", "baiduspider", "yandexbot",
 		"semrushbot", "ahrefsbot", "mj12bot", "dotbot", "bytespider", "gptbot",
 		"claudebot", "applebot", "facebookexternalhit", "twitterbot", "headlesschrome", "lighthouse",
+		"curl/", "wget/", "python-requests", "python-urllib", "httpx", "aiohttp",
+		"go-http-client", "axios/", "node-fetch", "undici", "libwww-perl", "okhttp",
+		"uptimerobot", "pingdom", "statuscake", "hetrixtools", "better uptime", "kuma",
+		"datadog", "newrelic", "site24x7", "censys", "shodan", "zgrab", "masscan",
+		"nuclei", "nikto", "sqlmap", "amazonbot", "petalbot", "oai-searchbot",
+		"perplexitybot", "anthropic-ai", "meta-externalagent", "bingpreview", "linkedinbot",
+		"whatsapp", "telegrambot", "discordbot", "slackbot", "scrapy", "playwright",
+		"puppeteer", "selenium",
 	} {
 		if strings.Contains(ua, m) {
 			return true
@@ -1449,15 +1921,10 @@ func isBotOrPrefetch(r *http.Request) bool {
 }
 
 func IsPublicIP(ip net.IP) bool {
-	if ip == nil || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+	if ip == nil || IsPrivateOrLocalIP(ip) {
 		return false
 	}
 	if v4 := ip.To4(); v4 != nil {
-		// RFC 6598 CGNAT 100.64.0.0/10
-		if v4[0] == 100 && (v4[1]&0xC0) == 64 {
-			return false
-		}
 		// RFC 5737 TEST-NET-1, TEST-NET-2, TEST-NET-3
 		if (v4[0] == 192 && v4[1] == 0 && v4[2] == 2) ||
 			(v4[0] == 198 && v4[1] == 51 && v4[2] == 100) ||

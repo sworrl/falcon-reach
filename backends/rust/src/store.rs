@@ -62,6 +62,14 @@ pub struct VisitorLedgerResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackfillReport {
+    pub backfilled: usize,
+    pub pruned: usize,
+    pub remaining_unknowns: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VisitRecord {
     pub ts: i64,
     pub day: String,
@@ -113,7 +121,8 @@ impl VisitStore {
             CREATE INDEX IF NOT EXISTS iv_site_ts ON visits(site, ts);
             CREATE INDEX IF NOT EXISTS iv_site_day ON visits(site, day);
             CREATE INDEX IF NOT EXISTS iv_site_country ON visits(site, country);
-            CREATE INDEX IF NOT EXISTS iv_ts ON visits(ts);",
+            CREATE INDEX IF NOT EXISTS iv_ts ON visits(ts);
+            CREATE INDEX IF NOT EXISTS iv_uid ON visits(uid);",
         )
         .map_err(|e| format!("failed to init schema: {e}"))?;
 
@@ -137,6 +146,136 @@ impl VisitStore {
             c.clear();
         }
         Ok(())
+    }
+
+    pub fn lookup_known_geo_by_uid(
+        &self,
+        uid: &str,
+    ) -> Result<Option<(String, String, String)>, String> {
+        let conn = self.conn.lock().map_err(|_| "db mutex poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT country, region, city FROM visits WHERE uid = ?1 AND country != '??' ORDER BY ts DESC LIMIT 1",
+            )
+            .map_err(|e| format!("uid geo lookup prepare failed: {e}"))?;
+        let mut rows = stmt
+            .query_map(params![uid], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| format!("uid geo lookup query failed: {e}"))?;
+        match rows.next() {
+            Some(Ok(triple)) => Ok(Some(triple)),
+            Some(Err(e)) => Err(format!("uid geo row failed: {e}")),
+            None => Ok(None),
+        }
+    }
+
+    pub fn backfill_unknowns(
+        &self,
+        site_filter: Option<&str>,
+        prune_remaining: bool,
+    ) -> Result<BackfillReport, String> {
+        let mut conn = self.conn.lock().map_err(|_| "db mutex poisoned".to_string())?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("backfill transaction failed: {e}"))?;
+        let site_key = normalize_site_filter(site_filter);
+
+        let backfilled = if site_key == "all" {
+            tx.execute(
+                "UPDATE visits AS v
+                 SET country = (
+                     SELECT k.country FROM visits k
+                     WHERE k.uid = v.uid AND k.country != '??'
+                     ORDER BY k.ts DESC LIMIT 1
+                 ),
+                 region = COALESCE((
+                     SELECT k.region FROM visits k
+                     WHERE k.uid = v.uid AND k.country != '??'
+                     ORDER BY k.ts DESC LIMIT 1
+                 ), ''),
+                 city = COALESCE((
+                     SELECT k.city FROM visits k
+                     WHERE k.uid = v.uid AND k.country != '??'
+                     ORDER BY k.ts DESC LIMIT 1
+                 ), '')
+                 WHERE v.country = '??'
+                   AND EXISTS (SELECT 1 FROM visits k WHERE k.uid = v.uid AND k.country != '??')",
+                [],
+            )
+            .map_err(|e| format!("backfill update failed: {e}"))?
+        } else {
+            tx.execute(
+                "UPDATE visits AS v
+                 SET country = (
+                     SELECT k.country FROM visits k
+                     WHERE k.uid = v.uid AND k.country != '??'
+                     ORDER BY k.ts DESC LIMIT 1
+                 ),
+                 region = COALESCE((
+                     SELECT k.region FROM visits k
+                     WHERE k.uid = v.uid AND k.country != '??'
+                     ORDER BY k.ts DESC LIMIT 1
+                 ), ''),
+                 city = COALESCE((
+                     SELECT k.city FROM visits k
+                     WHERE k.uid = v.uid AND k.country != '??'
+                     ORDER BY k.ts DESC LIMIT 1
+                 ), '')
+                 WHERE v.site = ?1
+                   AND v.country = '??'
+                   AND EXISTS (SELECT 1 FROM visits k WHERE k.uid = v.uid AND k.country != '??')",
+                params![site_key],
+            )
+            .map_err(|e| format!("backfill update failed: {e}"))?
+        };
+
+        let pruned = if prune_remaining {
+            if site_key == "all" {
+                tx.execute("DELETE FROM visits WHERE country = '??'", [])
+                    .map_err(|e| format!("prune failed: {e}"))?
+            } else {
+                tx.execute(
+                    "DELETE FROM visits WHERE site = ?1 AND country = '??'",
+                    params![site_key],
+                )
+                .map_err(|e| format!("prune failed: {e}"))?
+            }
+        } else {
+            0
+        };
+
+        let remaining_unknowns: i64 = if site_key == "all" {
+            tx.query_row(
+                "SELECT COUNT(*) FROM visits WHERE country = '??'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("count remaining unknowns failed: {e}"))?
+        } else {
+            tx.query_row(
+                "SELECT COUNT(*) FROM visits WHERE site = ?1 AND country = '??'",
+                params![site_key],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("count remaining unknowns failed: {e}"))?
+        };
+
+        tx.commit().map_err(|e| format!("backfill commit failed: {e}"))?;
+        drop(conn);
+
+        if let Ok(mut c) = self.cache.lock() {
+            c.clear();
+        }
+        Ok(BackfillReport {
+            backfilled,
+            pruned,
+            remaining_unknowns,
+        })
     }
 
     pub fn import_visits(&self, rows: &[VisitRecord]) -> Result<usize, String> {

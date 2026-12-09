@@ -11,7 +11,7 @@ Standalone, privacy-first visitor map ledger and anonymous traffic telemetry sta
 - **24-hour 144-slice traffic sparkline ([VisitorSparkline.tsx](src/react/VisitorSparkline.tsx), [sparklineCanvas.ts](src/core/sparklineCanvas.ts))**: Inline 10-minute bucket sparkline that expands on hover or click into a pinned detail popover with views bars, peak marker, uniques overlay line, hover crosshair, and top 24h countries/states.
 - **Zero-framework vanilla mount + React bindings ([mountVanilla.ts](src/core/mountVanilla.ts), [FalconReachMap.tsx](src/react/FalconReachMap.tsx))**: Use `@falcontechnix/falcon-reach` in React 18/19 or mount directly into any static HTML page via `mountFalconReach()`.
 - **Special network badges and unlocated traffic handling ([geo.ts](src/core/geo.ts), [SpecialRegionIcon.tsx](src/react/SpecialRegionIcon.tsx))**: Sorts real ISO countries ahead of special network codes (`T1` rendered as `TOR` with an onion emblem, `A1` as `PROXY`, `A2` as `SAT`) and `??` rendered at the tail as `Unlocated` (configurable via `unknownDisplay="trailing" | "footnote" | "hide"`).
-- **Primary Rust backend ([backends/rust/](backends/rust/))**: Axum + Tokio + bundled SQLite (WAL mode) server (`falcon-reach-server`) with multi-CDN edge geolocation header extraction (Cloudflare, CloudFront, Fastly, Vercel, AppEngine), optional local MaxMind/DB-IP `.mmdb` lookup (`FALCON_REACH_GEOIP_MMDB`), rate-limited `ip-api.com` fallback (`FALCON_REACH_GEOIP_FALLBACK=auto`), per-IP token bucket rate limiting, bot/prefetch filtering, `1x1` pixel beacon, live concurrent presence (`/api/live`), Prometheus `/metrics`, and bearer-authenticated `/api/export` and `/api/import`.
+- **Primary Rust backend ([backends/rust/](backends/rust/))**: Axum + Tokio + bundled SQLite (WAL mode) server (`falcon-reach-server`) with a self-updating local MaxMind-format MMDB database, auto-updating Tor exit list (`T1`), CIDR-aware reverse proxy trust (`private,cloudflare`), multi-CDN edge geolocation header extraction, private IP filtering, same-`uid` history inheritance, per-IP token bucket rate limiting, bot/prefetch filtering, `1x1` pixel beacon, live concurrent presence (`/api/live`), Prometheus `/metrics`, and bearer-authenticated admin endpoints.
 - **Full-parity Go backup backend ([backends/go/](backends/go/))**: Pure-Go (`CGO_ENABLED=0` via `modernc.org/sqlite` and `maxminddb-golang`) server and embeddable package (`github.com/sworrl/falcon-reach/backends/go`) with identical SQLite schema, `HMAC-SHA256` visitor ID derivation, JSON schema, and `FALCON_REACH_*` configuration.
 - **Three-size vector emblem set and footer notice ([brandMark.ts](src/core/brandMark.ts), [AttributionFooter.tsx](src/react/AttributionFooter.tsx))**: Progressive icons at `sm` (20px), `md` (40px), and `lg` (88px) plus a closed Shadow DOM attribution badge required under AGPL-3.0 Section 7(b) (overridable with a commercial key).
 
@@ -125,6 +125,10 @@ Both backends read and write the exact same SQLite database schema and derive id
 | `/api/falcon-reach/check` | `POST` | Trigger a manual update check against policy (bearer token) |
 | `/api/falcon-reach/apply` | `POST` | Download, verify, and activate an update (`{"ref":"...","force":true}`, bearer token) |
 | `/api/falcon-reach/rollback` | `POST` | Roll back active runtime assets to the previous verified SHA (bearer token) |
+| `/api/falcon-reach/geoip/status` | `GET` | Local GeoIP MMDB status, Tor exit list count, and resolution diagnostics (bearer token) |
+| `/api/falcon-reach/geoip/update` | `POST` | Immediately download, verify (canary `8.8.8.8`), and hot-reload MMDB + Tor exit list (bearer token) |
+| `/api/falcon-reach/geoip/lookup` | `POST` | Test live IP resolution (`{"ip":"8.8.8.8"}`) across Tor list, MMDB, and fallback chain (bearer token) |
+| `/api/falcon-reach/backfill-unknowns` | `POST` | Backfill historical `??` rows sharing a `uid` and optionally prune remaining unknowns (`{"site":"all","pruneRemaining":false}`, bearer token) |
 
 ## Environment Variables
 
@@ -135,10 +139,16 @@ Both backends read and write the exact same SQLite database schema and derive id
 | `FALCON_REACH_HASH_SALT` | auto-generated `.salt` | HMAC secret for anonymous `uid` derivation |
 | `FALCON_REACH_SALT_MODE` | `static` | `static` (persistent uniques) or `daily` (UTC/local day rotation) |
 | `FALCON_REACH_TIMEZONE` | `UTC` | IANA timezone for `today_views` and `today_uniques` |
-| `FALCON_REACH_TRUST_PROXY_IPS` | `127.0.0.1,::1` | Comma-separated proxy peers allowed to supply forwarded IP headers |
+| `FALCON_REACH_TRUST_PROXY_IPS` | `private,cloudflare` | Comma-separated IPs, CIDRs, or presets (`private`, `cloudflare`) trusted for forwarded client IP headers |
 | `FALCON_REACH_TRUST_EDGE_HEADERS` | `true` | Read Cloudflare (`CF-IPCountry`, `CF-Region-Code`), CloudFront, Fastly, Vercel, AppEngine, or `X-Falcon-*` headers |
-| `FALCON_REACH_GEOIP_FALLBACK` | `auto` | `auto` (local `.mmdb` then rate-limited `ip-api.com`), `mmdb`, `ip-api`, or `none` |
-| `FALCON_REACH_GEOIP_MMDB` | unset | Optional path to local MaxMind GeoLite2 or DB-IP `.mmdb` file |
+| `FALCON_REACH_GEOIP_FALLBACK` | `mmdb` | `mmdb` (self-managed local MMDB + Tor list only), `auto` (local MMDB + external HTTP fallback), `ip-api`, or `none` |
+| `FALCON_REACH_GEOIP_MMDB` | `<runtime>/geoip/falcon-reach-geoip.mmdb` | Override path to an external or custom `.mmdb` file |
+| `FALCON_REACH_GEOIP_AUTO_UPDATE` | `true` | Automatically bootstrap and refresh the local GeoIP `.mmdb` database in memory with zero downtime |
+| `FALCON_REACH_GEOIP_UPDATE_HOURS` | `168` | Hours between background GeoIP `.mmdb` refresh checks |
+| `FALCON_REACH_GEOIP_MMDB_URL` | unset | Custom direct URL (`.mmdb`, `.mmdb.gz`, or `.tar.gz`) overriding the built-in DB-IP / GeoLite2 mirror chain |
+| `FALCON_REACH_MAXMIND_LICENSE_KEY` | unset | Optional MaxMind license key for direct `GeoLite2-City` downloads |
+| `FALCON_REACH_GEOIP_TOR_LIST` | `true` | Auto-refresh Tor exit IP list every 6 hours so Tor traffic resolves as `T1` without edge headers |
+| `FALCON_REACH_IGNORE_PRIVATE_IPS` | `true` | Ignore unrouted loopback/LAN/CGNAT requests that lack edge geo headers instead of logging `??` |
 | `FALCON_REACH_RATE_LIMIT_PER_MIN` | `60` | Per-IP token refill rate (`0` disables) |
 | `FALCON_REACH_RATE_LIMIT_BURST` | `20` | Per-IP token burst allowance |
 | `FALCON_REACH_DEDUP_SECS` | `0` | Optional `(site, uid)` deduplication window in seconds |
@@ -180,10 +190,11 @@ Generate `policy.json`, `falcon-reach.env`, `falconReachRuntime.ts`, systemd uni
 npx @falcontechnix/falcon-reach falcon-reach-deploy
 ```
 
-Check or apply static runtime updates manually:
+Check or apply static runtime updates manually, or pre-seed the local GeoIP database:
 
 ```bash
 npx @falcontechnix/falcon-reach falcon-reach-update --out /var/www/example.com/falcon-reach-runtime --apply
+npx @falcontechnix/falcon-reach falcon-reach-update --geoip --geoip-out /var/lib/falcon-reach/runtime/geoip
 ```
 
 Dockerfiles for both backends live under [deploy/Dockerfile.rust](deploy/Dockerfile.rust) and [deploy/Dockerfile.go](deploy/Dockerfile.go).
