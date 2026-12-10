@@ -7,6 +7,8 @@ import test from 'node:test';
 
 import {
   buildUnifiedAttributionMarkup,
+  compareAttributionSemver,
+  FRX_VERSION,
   computeCommercialLicenseSignature,
   computeLoupeGeometry,
   createDemoVisitorData,
@@ -219,6 +221,26 @@ test('Runtime manifest normalizer and safe attribution registration handle non-b
   assert.ok(mingledHtml.indexOf('Weather-FX') < mingledHtml.indexOf('FalconReach'));
   assert.equal((mingledHtml.match(/by Falcon Technix/g) ?? []).length, 1);
   assert.equal((mingledHtml.match(/class="lic"/g) ?? []).length, 1);
+
+  const pkg = JSON.parse(readFileSync(resolve(import.meta.dirname, '..', 'package.json'), 'utf8')) as { version: string };
+  assert.equal(FRX_VERSION, pkg.version);
+  assert.equal(compareAttributionSemver('1.3.2', '1.3.1'), 1);
+
+  const updHtml = buildUnifiedAttributionMarkup(
+    [
+      { ...wfxEntry, currentVersion: '1.9.2' },
+      { ...frxEntry, currentVersion: '1.3.1' },
+    ],
+    true,
+    new Map([
+      ['weather-fx', '1.9.2'],
+      ['falcon-reach', '1.3.2'],
+    ]),
+  );
+  assert.ok(updHtml.includes('>v1.9.2<'));
+  assert.ok(updHtml.includes('>v1.3.1<'));
+  assert.ok(updHtml.includes('Update v1.3.2'));
+  assert.ok(!updHtml.includes('Update v1.9.2'));
 });
 
 test('Auto-update policy engine evaluates modes, maintenance windows, and triggers', () => {

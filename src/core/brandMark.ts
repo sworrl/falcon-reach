@@ -3,6 +3,7 @@
 import { detectAttributionDarkMode, registerFtAttribution } from './attributionRegistry';
 
 export const FRX_BRAND_NAME = 'FalconReach';
+export const FRX_VERSION = '1.3.1';
 export const FRX_BRAND_ADDENDUM = 'by Falcon Technix';
 export const FRX_BRAND_FULL = 'FalconReach by Falcon Technix';
 export const FRX_BRAND_URL = 'https://falcontechnix.com/#falcon-reach';
@@ -203,6 +204,9 @@ export function registerFalconReachAttribution(
       borderDark: 'rgba(216, 150, 67, 0.28)',
       borderLight: 'rgba(217, 119, 6, 0.24)',
       legacyHostAttr: 'data-frx-attribution-host',
+      currentVersion: FRX_VERSION,
+      latestVersionUrl: 'https://raw.githubusercontent.com/sworrl/falcon-reach/main/package.json',
+      runtimeManifestUrl: '/falcon-reach-runtime/manifest.json',
       getIconSvg: (iconTheme) => getBrandIconSvg('sm', { theme: iconTheme }),
     },
     dark,

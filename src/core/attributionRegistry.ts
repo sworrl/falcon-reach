@@ -12,6 +12,9 @@ export interface FtAttributionEntry {
   readonly borderDark: string;
   readonly borderLight: string;
   readonly legacyHostAttr?: string | undefined;
+  readonly currentVersion?: string | undefined;
+  readonly latestVersionUrl?: string | undefined;
+  readonly runtimeManifestUrl?: string | undefined;
   readonly getIconSvg: (theme: 'dark' | 'light') => string;
 }
 
@@ -19,6 +22,9 @@ interface RegistryRecord {
   entry: FtAttributionEntry;
   refs: number;
   isDark: boolean;
+  latestVersion?: string | null | undefined;
+  checkedAt?: number | undefined;
+  checking?: boolean | undefined;
 }
 
 interface FtAttributionRegistry {
@@ -39,6 +45,8 @@ interface FtAttributionRegistry {
 const REGISTRY_KEY = '__FT_ATTRIBUTION_REGISTRY__';
 const HOST_ATTR = 'data-ft-attribution-host';
 const SHADOW_MAP = new WeakMap<HTMLElement, ShadowRoot>();
+const UPDATE_CACHE_PREFIX = '__ft_attr_upd_v3_';
+const UPDATE_CHECK_TTL_MS = 10 * 60 * 1000;
 
 function escHtml(raw: string): string {
   return String(raw).replace(/[&<>"]/g, (ch) => {
@@ -55,6 +63,38 @@ function escHtml(raw: string): string {
         return ch;
     }
   });
+}
+
+function parseVersionTuple(
+  raw: string | null | undefined,
+): { major: number; minor: number; patch: number; pre: string } | null {
+  if (!raw) return null;
+  const cleaned = raw.trim().replace(/^v/i, '');
+  const m = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(cleaned);
+  if (!m) return null;
+  return {
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    patch: Number(m[3]),
+    pre: m[4] ?? '',
+  };
+}
+
+/**
+ * Compare two semver strings (`v1.9.1` vs `1.9.2`). Returns `1` if `a > b`,
+ * `-1` if `a < b`, or `0` when equal or non-semver.
+ */
+export function compareAttributionSemver(a: string | null | undefined, b: string | null | undefined): -1 | 0 | 1 {
+  const pa = parseVersionTuple(a);
+  const pb = parseVersionTuple(b);
+  if (!pa || !pb) return 0;
+  if (pa.major !== pb.major) return pa.major > pb.major ? 1 : -1;
+  if (pa.minor !== pb.minor) return pa.minor > pb.minor ? 1 : -1;
+  if (pa.patch !== pb.patch) return pa.patch > pb.patch ? 1 : -1;
+  if (!pa.pre && pb.pre) return 1;
+  if (pa.pre && !pb.pre) return -1;
+  if (pa.pre === pb.pre) return 0;
+  return pa.pre > pb.pre ? 1 : -1;
 }
 
 export function detectAttributionDarkMode(): boolean {
@@ -123,6 +163,7 @@ function applyMandatoryHostStyles(el: HTMLElement): void {
 export function buildUnifiedAttributionMarkup(
   entries: readonly FtAttributionEntry[],
   isDark: boolean,
+  latestVersions?: ReadonlyMap<string, string | null | undefined>,
 ): string {
   const sorted = [...entries].sort((a, b) => a.order - b.order || a.name.localeCompare(b.name));
   if (sorted.length === 0) return '';
@@ -131,6 +172,12 @@ export function buildUnifiedAttributionMarkup(
   const bg = isDark ? 'rgba(9, 14, 22, 0.90)' : 'rgba(248, 250, 252, 0.95)';
   const fg = isDark ? '#e2e8f0' : '#0f172a';
   const muted = isDark ? '#94a3b8' : '#475569';
+  const verBg = isDark ? 'rgba(148, 163, 184, 0.12)' : 'rgba(15, 23, 42, 0.06)';
+  const verBorder = isDark ? 'rgba(148, 163, 184, 0.24)' : 'rgba(15, 23, 42, 0.14)';
+  const verFg = isDark ? '#cbd5e1' : '#334155';
+  const updBg = isDark ? 'rgba(16, 185, 129, 0.16)' : 'rgba(5, 150, 105, 0.12)';
+  const updBorder = isDark ? 'rgba(52, 211, 153, 0.44)' : 'rgba(5, 150, 105, 0.36)';
+  const updFg = isDark ? '#6ee7b7' : '#047857';
   const badgeBg = isDark ? 'rgba(251, 191, 36, 0.14)' : 'rgba(217, 119, 6, 0.12)';
   const badgeBorder = isDark ? 'rgba(251, 191, 36, 0.34)' : 'rgba(217, 119, 6, 0.32)';
   const badgeFg = isDark ? '#fde68a' : '#92400e';
@@ -156,13 +203,30 @@ export function buildUnifiedAttributionMarkup(
     .map((entry, idx) => {
       const accent = isDark ? entry.accentDark : entry.accentLight;
       const sep = idx > 0 ? `<span class="mingle" aria-hidden="true">+</span>` : '';
+      const curVer = entry.currentVersion ? entry.currentVersion.trim().replace(/^v/i, '') : '';
+      const latestVerRaw = latestVersions?.get(entry.id) ?? null;
+      const latestVer = latestVerRaw ? latestVerRaw.trim().replace(/^v/i, '') : '';
+      const hasWaitingUpdate = Boolean(curVer && latestVer && compareAttributionSemver(latestVer, curVer) > 0);
+      const verHtml = curVer
+        ? `<span class="ver" title="Installed ${escHtml(entry.name)} v${escHtml(curVer)}">v${escHtml(curVer)}</span>`
+        : '';
+      const updHtml = hasWaitingUpdate
+        ? `<a class="upd" href="${escHtml(entry.repoUrl)}/releases" target="_blank" rel="noopener noreferrer" ` +
+          `title="Waiting update for ${escHtml(entry.name)}: v${escHtml(curVer)} to v${escHtml(latestVer)}">` +
+          `<span class="upd-dot" aria-hidden="true"></span><span>Update v${escHtml(latestVer)}</span></a>`
+        : '';
+
       return (
         sep +
+        `<span class="brand-group">` +
         `<a class="brand" href="${escHtml(entry.brandUrl)}" target="_blank" rel="noopener noreferrer" ` +
-        `style="--ft-accent:${accent}" title="${escHtml(entry.name)} (${escHtml(entry.licenseLabel)})">` +
+        `style="--ft-accent:${accent}" title="${escHtml(entry.name)}${curVer ? ` v${escHtml(curVer)}` : ''} (${escHtml(entry.licenseLabel)})">` +
         `${entry.getIconSvg(theme)}` +
         `<span class="name">${escHtml(entry.name)}</span>` +
-        `</a>`
+        `</a>` +
+        verHtml +
+        updHtml +
+        `</span>`
       );
     })
     .join('');
@@ -208,6 +272,11 @@ export function buildUnifiedAttributionMarkup(
         align-items: center;
         gap: 6px;
       }
+      .brand-group {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+      }
       .brand {
         display: inline-flex;
         align-items: center;
@@ -223,6 +292,48 @@ export function buildUnifiedAttributionMarkup(
         color: ${fg};
         letter-spacing: -0.01em;
         transition: color 0.15s ease;
+      }
+      .ver {
+        display: inline-flex;
+        align-items: center;
+        padding: 1px 5px;
+        border-radius: 9999px;
+        border: 1px solid ${verBorder};
+        background: ${verBg};
+        color: ${verFg};
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 9.5px;
+        font-weight: 600;
+        line-height: 1.2;
+      }
+      .upd {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 1px 6px;
+        border-radius: 9999px;
+        border: 1px solid ${updBorder};
+        background: ${updBg};
+        color: ${updFg};
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 9.5px;
+        font-weight: 700;
+        line-height: 1.2;
+        text-decoration: none;
+      }
+      .upd:hover {
+        filter: brightness(1.12);
+      }
+      .upd-dot {
+        width: 5px;
+        height: 5px;
+        border-radius: 9999px;
+        background: currentColor;
+        animation: ft-upd-pulse 1.8s ease-in-out infinite;
+      }
+      @keyframes ft-upd-pulse {
+        0%, 100% { opacity: 1; }
+        50% { opacity: 0.4; }
       }
       .mingle {
         color: ${muted};
@@ -272,14 +383,79 @@ export function buildUnifiedAttributionMarkup(
   `;
 }
 
+function readCachedLatestVersion(id: string, currentVersion: string): string | null {
+  try {
+    if (typeof sessionStorage === 'undefined') return null;
+    const raw = sessionStorage.getItem(`${UPDATE_CACHE_PREFIX}${id}_${currentVersion}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { latestVersion?: string | null; ts?: number };
+    if (!parsed.ts || Date.now() - parsed.ts > UPDATE_CHECK_TTL_MS) return null;
+    return typeof parsed.latestVersion === 'string' && parsed.latestVersion ? parsed.latestVersion : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedLatestVersion(id: string, currentVersion: string, latestVersion: string | null): void {
+  try {
+    if (typeof sessionStorage === 'undefined') return;
+    sessionStorage.setItem(
+      `${UPDATE_CACHE_PREFIX}${id}_${currentVersion}`,
+      JSON.stringify({ latestVersion, ts: Date.now() }),
+    );
+  } catch {
+    // Ignore storage quota or private-mode restriction
+  }
+}
+
+async function fetchJsonVersion(url: string): Promise<string | null> {
+  if (typeof fetch !== 'function') return null;
+  try {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const tid = controller && typeof window !== 'undefined' ? window.setTimeout(() => controller.abort(), 5000) : null;
+    try {
+      const res = await fetch(url, {
+        cache: 'no-store',
+        headers: { Accept: 'application/json' },
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      if (!res.ok) return null;
+      const data = (await res.json()) as Record<string, unknown>;
+      const remoteVer = typeof data['remoteVersion'] === 'string' ? data['remoteVersion'].trim() : '';
+      const activeVer = typeof data['version'] === 'string' ? data['version'].trim() : '';
+      if (remoteVer && activeVer) {
+        return compareAttributionSemver(remoteVer, activeVer) >= 0 ? remoteVer : activeVer;
+      }
+      return remoteVer || activeVer || null;
+    } finally {
+      if (tid !== null && typeof window !== 'undefined') window.clearTimeout(tid);
+    }
+  } catch {
+    return null;
+  }
+}
+
 function getOrCreateRegistry(): FtAttributionRegistry {
   const g = globalThis as unknown as Record<string, unknown>;
   const existing = g[REGISTRY_KEY] as FtAttributionRegistry | undefined;
-  if (existing && typeof existing.register === 'function') {
+  if (existing && typeof existing.register === 'function' && existing.version >= 3) {
     return existing;
   }
 
   const entries = new Map<string, RegistryRecord>();
+  if (existing && existing.entries instanceof Map) {
+    for (const [k, rec] of existing.entries.entries()) {
+      entries.set(k, {
+        entry: rec.entry,
+        refs: rec.refs,
+        isDark: rec.isDark,
+        latestVersion: rec.latestVersion ?? null,
+        checkedAt: rec.checkedAt ?? 0,
+      });
+    }
+    if (existing.observer) existing.observer.disconnect();
+    if (existing.timer !== null && typeof window !== 'undefined') window.clearInterval(existing.timer);
+  }
 
   const syncLegacyAttrs = (host: HTMLElement) => {
     for (const rec of entries.values()) {
@@ -355,12 +531,56 @@ function getOrCreateRegistry(): FtAttributionRegistry {
     cleanupDuplicateOrLegacyHosts(reg.host);
 
     const activeEntries: FtAttributionEntry[] = [];
+    const latestVersions = new Map<string, string | null | undefined>();
     let resolvedDark = false;
     for (const rec of entries.values()) {
       activeEntries.push(rec.entry);
+      latestVersions.set(rec.entry.id, rec.latestVersion);
       if (rec.isDark) resolvedDark = true;
     }
-    reg.shadow.innerHTML = buildUnifiedAttributionMarkup(activeEntries, resolvedDark);
+    reg.shadow.innerHTML = buildUnifiedAttributionMarkup(activeEntries, resolvedDark, latestVersions);
+  };
+
+  const checkEntryUpdate = (rec: RegistryRecord) => {
+    const e = rec.entry;
+    if (typeof window === 'undefined' || !e.currentVersion) return;
+    if (!e.latestVersionUrl && !e.runtimeManifestUrl) return;
+    const now = Date.now();
+    if (rec.checking || (rec.checkedAt && now - rec.checkedAt < UPDATE_CHECK_TTL_MS)) return;
+
+    const cached = readCachedLatestVersion(e.id, e.currentVersion);
+    if (cached !== null) {
+      rec.latestVersion = cached;
+      rec.checkedAt = now;
+      if (compareAttributionSemver(cached, e.currentVersion) > 0) render();
+      return;
+    }
+
+    rec.checking = true;
+    rec.checkedAt = now;
+    const lookups: Promise<string | null>[] = [];
+    if (e.latestVersionUrl) lookups.push(fetchJsonVersion(e.latestVersionUrl));
+    if (e.runtimeManifestUrl && window.location.protocol.startsWith('http')) {
+      lookups.push(fetchJsonVersion(e.runtimeManifestUrl));
+    }
+
+    void Promise.all(lookups)
+      .then((results) => {
+        rec.checking = false;
+        let best: string | null = rec.latestVersion ?? null;
+        for (const v of results) {
+          if (!v) continue;
+          if (!best || compareAttributionSemver(v, best) > 0) best = v;
+        }
+        rec.latestVersion = best;
+        if (e.currentVersion) writeCachedLatestVersion(e.id, e.currentVersion, best);
+        if (entries.has(e.id) && e.currentVersion && best && compareAttributionSemver(best, e.currentVersion) > 0) {
+          render();
+        }
+      })
+      .catch(() => {
+        rec.checking = false;
+      });
   };
 
   const ensureIntegrity = () => {
@@ -385,6 +605,9 @@ function getOrCreateRegistry(): FtAttributionRegistry {
     ) {
       applyMandatoryHostStyles(reg.host);
     }
+    for (const rec of entries.values()) {
+      checkEntryUpdate(rec);
+    }
   };
 
   const startWatchers = () => {
@@ -404,7 +627,7 @@ function getOrCreateRegistry(): FtAttributionRegistry {
   };
 
   const reg: FtAttributionRegistry = {
-    version: 2,
+    version: 3,
     entries,
     host: null,
     shadow: null,
@@ -414,33 +637,41 @@ function getOrCreateRegistry(): FtAttributionRegistry {
     ensureIntegrity,
     register(entry, isDark) {
       const prev = entries.get(entry.id);
+      let rec: RegistryRecord;
       if (prev) {
         prev.entry = entry;
         prev.refs += 1;
         prev.isDark = isDark;
+        if (prev.entry.currentVersion && entry.currentVersion && prev.entry.currentVersion !== entry.currentVersion) {
+          prev.checkedAt = 0;
+          prev.latestVersion = null;
+        }
+        rec = prev;
       } else {
-        entries.set(entry.id, { entry, refs: 1, isDark });
+        rec = { entry, refs: 1, isDark, latestVersion: null, checkedAt: 0 };
+        entries.set(entry.id, rec);
       }
       render();
+      checkEntryUpdate(rec);
       startWatchers();
 
       let cleaned = false;
       return {
         updateTheme(nextDark: boolean) {
           if (cleaned) return;
-          const rec = entries.get(entry.id);
-          if (rec && rec.isDark !== nextDark) {
-            rec.isDark = nextDark;
+          const r = entries.get(entry.id);
+          if (r && r.isDark !== nextDark) {
+            r.isDark = nextDark;
             render();
           }
         },
         unregister() {
           if (cleaned) return;
           cleaned = true;
-          const rec = entries.get(entry.id);
-          if (!rec) return;
-          rec.refs -= 1;
-          if (rec.refs <= 0) {
+          const r = entries.get(entry.id);
+          if (!r) return;
+          r.refs -= 1;
+          if (r.refs <= 0) {
             entries.delete(entry.id);
             if (entry.legacyHostAttr && reg.host) {
               reg.host.removeAttribute(entry.legacyHostAttr);

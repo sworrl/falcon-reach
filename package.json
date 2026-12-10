@@ -1,6 +1,6 @@
 {
   "name": "@falcontechnix/falcon-reach",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "description": "FalconReach by Falcon Technix: privacy-first visitor map ledger with US flag-fabric loupe, 24h activity sparkline, Rust primary backend, and Go backup.",
   "license": "AGPL-3.0-only",
   "type": "module",
